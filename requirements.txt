@@ -1,0 +1,9 @@
+# CPU worker and offline converter, Python 3.12 x64
+numpy==2.5.5
+faiss-cpu==1.15.0
+onnx==1.22.0
+pillow==12.3.0
+openvino==2026.5.1
+starlette==1.6.0
+uvicorn==0.52.4
+websockets==17.1

@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+.pytest_cache/
+*.wav
+*.onnx
+*.pth
+*.index
+*.zip
+*.log
