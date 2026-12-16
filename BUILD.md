@@ -19,6 +19,24 @@ Check out this repository as `hybrid` under a matching Windows x64 Voice Changer
 .\.venv\Scripts\python.exe -B hybrid/build.py dist/hybrid-1.15.0
 ```
 
+<a id="rocm"></a>
+### ROCm 診断 · 诊断 · Diagnostics
+
+MIGraphX 用の独立した環境で、親リポジトリのルートから実行します。最初に行列積を検証し、必要に応じて各段の変換済みグラフを指定します。実際の音声は使いません。
+
+在独立的 MIGraphX 环境中从主仓库根目录运行。先验证矩阵乘法，也可指定各阶段的已转换模型。只使用合成输入。
+
+Use a separate MIGraphX environment at the parent repository root. Check matrix multiplication first. Optionally test each prepared graph with synthetic inputs. A successful matrix check alone does not establish model compatibility.
+
+```sh
+python -m hybrid.rocm
+python -m hybrid.rocm --stage vec --model path/to/content.onnx --frames 147840
+python -m hybrid.rocm --stage f0 --model path/to/pitch.onnx --frames 30720
+python -m hybrid.rocm --stage rvc --model path/to/decoder.onnx --frames 23040
+```
+
+`--frames` is the stage graph length at 48 kHz. Supply the actual length for fixed graphs. Each check requires GPU node assignment and reports setup time, the first run and the median of five warm runs. CPU-only fallback fails the check. To enable the worker route directly, set `VC_HYBRID_ROCM=1` and `VC_HYBRID_POLICY=111` in an ORT-capable worker environment. Choose `mix-r-o-o` for content only or `mix-r-r-r` for all three stages.
+
 ### 別の場所から · 独立检出 · Separate checkout
 
 ```powershell

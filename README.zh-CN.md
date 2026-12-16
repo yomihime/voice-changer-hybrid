@@ -12,6 +12,10 @@
 
 Beatrice 优先使用 OpenVINO CPU，也可按设备和环境选择核显、ONNX Runtime CPU 或 CUDA。模型和预训练权重需另行准备。
 
+### ROCm（实验性）
+
+适用于配有 [MIGraphX](https://onnxruntime.ai/docs/execution-providers/MIGraphX-ExecutionProvider.html) 的 RVC 独占会话。Server 允许 ROCm 后，可在 Client 高级设置中按阶段选用首个可用的兼容 GPU。Windows 分发包不含专用驱动或插件。尚未在 AMD 显卡上验证。[运行诊断](BUILD.md#rocm)
+
 ## 结构
 
 - `hybrid_worker.py` 和 `transport.py` 负责 Host 通信和会话管理。
