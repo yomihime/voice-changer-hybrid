@@ -12,6 +12,10 @@ Hybrid is the real-time voice conversion engine for [Voice Changer](https://gith
 
 Beatrice prefers OpenVINO CPU. You can also select integrated graphics, ONNX Runtime CPU or CUDA when available. Supply your own models and pretrained weights.
 
+### ROCm (experimental)
+
+Dedicated RVC sessions can use [MIGraphX](https://onnxruntime.ai/docs/execution-providers/MIGraphX-ExecutionProvider.html). Allow ROCm in Server to select the first compatible GPU per stage in Client advanced settings. The Windows package does not include the driver or plugin. AMD hardware testing is pending. [Run diagnostics](BUILD.md#rocm)
+
 ## Structure
 
 - `hybrid_worker.py` and `transport.py` manage Host communication and sessions.

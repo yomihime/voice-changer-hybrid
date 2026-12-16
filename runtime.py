@@ -282,7 +282,7 @@ def open_ort_session(name, source, device, cuda_dll_dir=None, stream=None, accel
 
     providers = ["CPUExecutionProvider"]
     if device == "ROCm":
-        if os.environ.get("VC_HYBRID_ROCM") != "1" or not rocm.available():
+        if os.environ.get("VC_HYBRID_ROCM") != "1":
             raise RuntimeError("ROCm requires an enabled MIGraphX device")
         providers.insert(0, rocm.PROVIDER)
     if device == "CUDA":
@@ -307,12 +307,14 @@ def open_ort_session(name, source, device, cuda_dll_dir=None, stream=None, accel
     if acceleration == "graph":
         cuda_options["enable_cuda_graph"] = "1"
     requested = [(providers[0], cuda_options), *providers[1:]] if device == "CUDA" else providers
+    if device == "ROCm":
+        requested = rocm.bind(options)
     dll = cuda_binding.cuda_runtime() if device == "CUDA" else None
     with cuda_binding.cuda_device(dll, device_id):
         session = ort.InferenceSession(source, sess_options=options, providers=requested)
     session.disable_fallback()
     actual = session.get_providers()
-    if actual != providers:
+    if actual != providers and not (device == "ROCm" and actual == [rocm.PROVIDER]):
         raise RuntimeError(f"Requested {providers} for {name}, ONNX Runtime reports {actual}")
     assigned = rocm.verify(session, name) if device == "ROCm" else {}
     if device == "CUDA":
