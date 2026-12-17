@@ -12,9 +12,13 @@ import time
 from uuid import uuid4
 
 if __package__:
+    from . import rocm
+    from .policy import parse_mix
     from .stream import BLOCKS
     from .policy import Policy, RUNTIMES, uses_precision, beatrice_profiles, describe_beatrice
 else:
+    import rocm
+    from policy import parse_mix
     from stream import BLOCKS
     from policy import Policy, RUNTIMES, uses_precision, beatrice_profiles, describe_beatrice
 
@@ -69,7 +73,7 @@ class Runtime:
     max_lanes = 5
 
     def __init__(self, data, pretrain, profile, requested, engine_type, options_type, *,
-                 shared_from=None, lane=0, route_base=None):
+                 shared_from=None, lane=0, route_base=None, preference="auto"):
         if __package__:
             from . import catalog, library
         else:
@@ -80,11 +84,13 @@ class Runtime:
         self.root_runtime = (shared_from.root_runtime if shared_from else route_base or self)
         self.policy = self.root_runtime.policy if self.root_runtime is not self else Policy(profile)
         self.routes = {}
+        self.preference = shared_from.preference if self.shared else preference
+        self.effective = shared_from.effective if self.shared else ""
         self.prepare_needed = False
         self.rollback = None
         self.switch_state = ""
         self.warmed = {}
-        pth = not self.shared and bool(library.checkpoint_exporter())
+        pth = not self.shared and (self.policy.torch_cuda or bool(library.checkpoint_exporter()))
         self.capabilities = {
             "audioEpoch": True, "hybridContext": True,
             "hybridLongContext": True, "hybridWideWindows": True, "hybridRvcV2": True, "hybridPthImport": pth,
@@ -92,6 +98,8 @@ class Runtime:
             "coverUpload": library.CAN_UPLOAD_ICON and not self.shared,
         }
         self.beatrice_profiles = () if self.shared or not library.CAN_IMPORT else beatrice_profiles(self.policy)
+        if self.policy.torch_only:
+            self.capabilities["modelFormats"]["RVC"] = ["pth"]
         if self.beatrice_profiles:
             self.capabilities["modelFormats"]["BeatriceV2"] = ["zip", "onnx"]
             self.capabilities["hybridBeatrice"] = True
@@ -100,7 +108,12 @@ class Runtime:
         self.embedders = {key: Path(pretrain) / name for key, name in EMBEDDERS.items()
                           if (Path(pretrain) / name).is_file() and not (Path(pretrain) / name).is_symlink()}
         self.profile = self.policy.initial if self.root_runtime is self else profile
+        if self.policy.torch_only:
+            self.embedders = {}
         self.rvc_profile = self.profile
+        self.auto_quality = (self.root_runtime is self and self.policy.enabled and self.profile == "cuda-all"
+                             and "cuda-all-e" in self.policy.profiles
+                             and os.environ.get("VC_HYBRID_PREFER_QUALITY") == "1")
         self.precision_supported = False
         self.engine_type = engine_type
         self.options_type = options_type
@@ -119,6 +132,7 @@ class Runtime:
             # Model library mutations are fenced until the final lane retires.
             self.unavailable = shared_from.unavailable
             self.occupied, self.slots = shared_from.occupied, shared_from.slots
+            self.export_available = shared_from.export_available
             self.chunk, self.slot = shared_from.chunk, requested
             if self.slot == shared_from.slot:
                 self.options = replace(self.root_runtime.options)
@@ -134,20 +148,30 @@ class Runtime:
                 path = self.embedders.get(key, Path(self.pretrain) / "content_vec_500.onnx")
                 parent_key = getattr(shared_from.engine, "embedder_key", None)
                 alternate = {"vec": path} if key != parent_key else {}
-                self.engine = shared_from.engine.fork(slot.model, slot.index, **alternate)
+                model = slot.checkpoint if self.effective == "torch" else slot.model
+                self.engine = shared_from.engine.fork(model, slot.index, **alternate)
             self.engine.embedder_key = self._key_for(self.slots[self.slot])
             self.error = None
         elif route_base:
             self.unavailable = route_base.unavailable
             self.occupied, self.slots = route_base.occupied, route_base.slots
+            self.export_available = route_base.export_available
             self.chunk = route_base.chunk
             self.options = replace(route_base.options)
-            self.select(route_base.slot, chunk=self.chunk)
+            self.select(route_base.slot if requested is None else requested, chunk=self.chunk)
         else:
             self.refresh_catalog()
         if not self.shared and not route_base and (requested is not None or self.slots):
             try:
-                self.select(int(requested) if requested is not None else catalog.preferred_slot(data, self.slots))
+                number = int(requested) if requested is not None else catalog.preferred_slot(data, self.slots)
+                voice = self.slots[number]
+                # Only on automatic startup, before any device has been pinned.
+                # An ONNX-only voice cannot use a torch-only CUDA device.
+                if (self.auto_quality and not voice.beatrice and not self.policy.ort_cuda
+                        and "torch" not in self.runtime_choices(voice) and "cpu" in self.policy.profiles):
+                    self.profile = self.rvc_profile = "cpu"
+                    self.auto_quality = False
+                self.select(number)
             except Exception as exc:
                 self.error = "model_load_failed"
                 print(f"Hybrid model selection failed ({type(exc).__name__}). Check model, weights and profile.",
@@ -158,6 +182,11 @@ class Runtime:
     def beatrice(self):
         return getattr(self.engine, "beatrice", False) is True
 
+    def runtime_choices(self, slot):
+        return [r for r in self.policy.runtimes if (
+            slot.checkpoint is not None and not self._key_for(slot) if r == "torch"
+            else not slot.needs_export or self.export_available)]
+
     def allows_profile(self, name):
         return name in self.beatrice_profiles if self.beatrice else self.policy.permits(self, name)
 
@@ -165,13 +194,17 @@ class Runtime:
     def parallel(self):
         return self.info["pipelineInfo"].get("parallelMode")
 
-    def fork(self, slot=None, *, lane=0):
+    def fork(self, slot=None, *, lane=0, preference=None):
         number = self.slot if slot is None else slot
         if (self.shared or not self.status.get("shared_capacity") or type(number) is not int
                 or (self.parallel == "streams" and number != self.slot)
                 or number not in self.slots or self.slots[number].beatrice or self.catalog.read_slot(self.root, number) != self.slots[number]):
             raise ValueError("Shared model unavailable")
-        if self.slots[number].needs_export:
+        if self.policy.enabled and self.policy.compatible(
+                self.slots[number], self.profile, self.preference if preference is None else preference,
+                embedder=self._key_for(self.slots[number])) != self.effective:
+            raise ValueError("Shared route incompatible with voice")
+        if self.slots[number].needs_export and self.effective != "torch":
             self.slots[number] = self.catalog.materialize(self.root, self.slots[number])
         child = Runtime(self.root.parent, self.pretrain, self.profile, number,
                         self.engine_type, self.options_type, shared_from=self, lane=lane)
@@ -188,15 +221,15 @@ class Runtime:
             route.close()
         self.routes.clear()
 
-    def create_route(self, profile):
+    def create_route(self, profile, *, preference="auto", route_id=None, slot=None):
         if self.beatrice or self.root_runtime is not self or not self.policy.enabled or not self.policy.permits(self, profile):
             raise ValueError("Profile not permitted")
-        route = Runtime(self.root.parent, self.pretrain, profile, None, self.engine_type,
-                        self.options_type, route_base=self)
+        route = Runtime(self.root.parent, self.pretrain, profile, slot, self.engine_type,
+                        self.options_type, route_base=self, preference=preference)
         if not route.status.get("shared_capacity"):
             route.close()
             raise ValueError("Profile is not shareable")
-        self.routes[profile] = route
+        self.routes[route_id or profile] = route
         self.publish()
         return route
 
@@ -204,10 +237,17 @@ class Runtime:
         self.clear_routes()
         self.warmed.clear()
         self.prepare_needed = True
+        if __package__:
+            from . import library
+        else:
+            import library
+        self.export_available = bool(library.checkpoint_exporter())
         self.occupied = self.catalog.occupied(self.root)
         self.slots = self.catalog.discover(self.root, self.occupied)
         if not self.beatrice_profiles:
             self.slots = {k: v for k, v in self.slots.items() if not v.beatrice}
+        if self.policy.torch_only:
+            self.slots = {k: v for k, v in self.slots.items() if v.checkpoint is not None}
         self.unavailable = self.catalog.unavailable(self.root, self.occupied, self.slots)
 
     @property
@@ -279,6 +319,9 @@ class Runtime:
         self.warmed.clear()
         if not self.beatrice:
             self.rvc_chunk = self.chunk
+            # Beatrice has its own profile. A later bare RVC slot request must
+            # not inherit an invisible pin from the previous voice family.
+            self.preference, self.effective = "auto", ""
         self.engine, self.profile, self.chunk = candidate, target, size
         self.options, self.slot = options, slot.number
         self.precision_supported = self.prepare_needed = False
@@ -289,47 +332,63 @@ class Runtime:
             self.times.clear()
         _close(previous)
 
-    def select(self, number, *, chunk=None, profile=None, options=None, change=None):
+    def select(self, number, *, chunk=None, profile=None, options=None, change=None, preference=None):
         slot = self.slots[number]
         if self.catalog.read_slot(self.root, number) != slot:
             raise ValueError("Slot changed on disk")
         if slot.beatrice:
             return self._select_beatrice(slot, chunk, profile, options)
         returning_to_rvc = self.beatrice
+        recommended = profile == "recommended"
+        if recommended:
+            profile = "cuda-all"
+        explicit = profile is not None
         if returning_to_rvc:
-            profile = self.rvc_profile
+            profile = profile or self.rvc_profile
             chunk = self.rvc_chunk
-        if slot.needs_export:
+        route = parse_mix(profile or self.profile)
+        preference = self.preference if preference is None else preference
+        key = change[0] if change else self._key_for(slot)
+        selected = self.policy.compatible(slot, profile or self.profile, preference, embedder=key)
+        direct = selected == "torch" or bool(route and route[0][2] == "ROCm" and rocm.use_hip() and slot.checkpoint)
+        if slot.needs_export and not direct:
             slot = self.slots[number] = self.catalog.materialize(self.root, slot)
         # A shape change recompiles the sessions. Keep the last working engine
         # intact until the replacement has run a complete block.
         if options is None:
             options = self.options if chunk and not returning_to_rvc else self.options_type(extra=self.options.extra,
                                                                    overlap=self.options.overlap)
-        candidate = self.engine_type(model=slot.model, pretrain=self.pretrain,
-                                     profile=profile or self.profile, index=slot.index)
-        key = change[0] if change else self._key_for(slot)
-        candidate.embedder_key = key
-        if key:
-            candidate.runtime.paths["vec"] = self.embedders[key]
         previous = self.engine
         reusable = previous is not None and not self.error and not self.beatrice
-        try:
-            # Probe only on model changes, never from a telemetry/audio callback.
-            supported = False
-            if self.policy.mixed_precision or uses_precision(profile or self.profile):
-                if self.root_runtime is not self:
-                    supported = self.root_runtime.precision_supported
-                elif reusable and number == self.slot:
-                    supported = self.precision_supported
+        # Resolve automatic quality only after checking this model. Explicit profiles remain strict.
+        supported = selected == "torch"
+        if not supported and not slot.needs_export and (self.policy.mixed_precision or uses_precision(profile or self.profile)):
+            # A PyTorch checkpoint says nothing about the oscillator in a
+            # different voice or its exported ONNX graph.
+            root = self.root_runtime
+            if root is not self and number == root.slot and root.effective != "torch":
+                supported = root.precision_supported
+            elif reusable and number == self.slot and self.effective != "torch":
+                supported = self.precision_supported
+            else:
+                if __package__:
+                    from .precision import supports_decoder
                 else:
-                    if __package__:
-                        from .precision import supports_decoder
-                    else:
-                        from precision import supports_decoder
-                    supported = supports_decoder(slot.model)
-                if uses_precision(profile or self.profile) and not supported:
-                    raise ValueError("Unsupported decoder for the selected precision")
+                    from precision import supports_decoder
+                supported = supports_decoder(slot.model)
+        if recommended or (self.auto_quality and not explicit and (profile or self.profile).startswith("cuda-all")):
+            target = "cuda-all-e" if supported else "cuda-all"
+            if recommended or target != self.profile or returning_to_rvc:
+                profile = target
+        if uses_precision(profile or self.profile) and not supported:
+            raise ValueError("Unsupported decoder for the selected precision")
+        model = slot.checkpoint if direct else slot.model
+        candidate = self.engine_type(model=model, pretrain=self.pretrain,
+                                     profile=profile or self.profile, index=slot.index)
+        try:
+            candidate.embedder_key = key
+            if key:
+                candidate.runtime.paths["vec"] = self.embedders[key]
             if self.policy.enabled:
                 root = self.root_runtime
                 for source in (root, *root.routes.values()):
@@ -359,6 +418,7 @@ class Runtime:
         self.warmed.clear()
         self.prepare_needed = True
         self.engine, self.options, self.slot = candidate, options, number
+        self.preference, self.effective = preference, selected
         self.precision_supported = supported
         self.error = None
         if chunk:
@@ -397,7 +457,7 @@ class Runtime:
                                     volume_mode=self.options.volume_mode, rmvpe_threshold=self.options.rmvpe_threshold,
                                     extra=self.options.extra, overlap=self.options.overlap)
         try:
-            child = self.parent.fork(number)
+            child = self.parent.fork(number, preference=self.preference)
             try:
                 child.engine.warmup(self.frames, options)
                 if self.catalog.read_slot(self.root, number) != self.slots[number]:
@@ -416,6 +476,31 @@ class Runtime:
         self.switch_state, self.error = "pending", None
         self.publish()
 
+    def slot_request(self, value):
+        parts = str(value).split(":")
+        if len(parts) == 1:
+            return self.preference, None, int(value)
+        if not self.policy.enabled or len(parts) > 3 or parts[0] not in ("auto", *self.policy.runtimes):
+            raise ValueError("Invalid slot runtime")
+        number = int(parts[-1])
+        profile = parts[1] if len(parts) == 3 else None
+        if self.slots[number].beatrice or (profile is not None and
+                not self.policy.permits_slot(profile)):
+            raise ValueError("Invalid slot profile")
+        return parts[0], profile, number
+
+    def selection(self, key, value):
+        pref, profile = self.preference, self.profile
+        if key == "hybridRuntime":
+            pref = value
+        elif ":" in value:
+            pref, profile = value.split(":", 1)
+        else:
+            profile = value
+        if pref not in ("auto", *self.policy.runtimes):
+            raise ValueError("Invalid runtime selection")
+        return pref, profile
+
     def update(self, key, value):
         if self.beatrice and key == "hybridProfile":
             if value not in self.beatrice_profiles:
@@ -426,16 +511,19 @@ class Runtime:
             return
         if self.beatrice and key not in ("modelSlotIndex", "tran", "dstId", "serverReadChunkSize"):
             raise ValueError("RVC control unavailable for Beatrice")
-        if key == "hybridProfile":
-            if (self.shared or not self.policy.enabled or not self.policy.permits(self, value)
+        if key in ("hybridRuntime", "hybridProfile"):
+            pref, profile = self.selection(key, value)
+            if (self.shared or not self.policy.enabled or not self.policy.permits(self, profile)
                     or self.engine is None):
                 raise ValueError("Profile not permitted")
-            if value != self.profile:
-                self.select(self.slot, chunk=self.chunk, profile=value)
+            if profile != self.profile or pref != self.preference:
+                self.select(self.slot, chunk=self.chunk, profile=profile, preference=pref)
                 self.epoch = uuid4().hex
                 self.count = self.failures = 0
                 self.times.clear()
-                self.publish()
+            if key == "hybridProfile":
+                self.auto_quality = False
+            self.publish()
             return
         if self.shared and key == "modelSlotIndex":
             self._switch_shared(int(value))
@@ -445,7 +533,10 @@ class Runtime:
                 raise ValueError("Shared streams require the loaded block size")
             return
         if key == "modelSlotIndex":
-            self.select(int(value))
+            pref, profile, number = self.slot_request(value)
+            self.select(number, profile=profile, preference=pref)
+            if profile is not None:
+                self.auto_quality = profile == "recommended"
             self.catalog.remember_slot(self.root.parent, self.slot)
         elif self.engine is None:
             raise ValueError("No active model")
@@ -573,15 +664,19 @@ class Runtime:
             "model": {"ready": ready, "slot": self.slot, "backend": "hybrid", "device": device, "error": self.error},
             "server_device": STOPPED, "metrics": metrics,
         }
+        inference = describe_beatrice(self) if self.beatrice else self.policy.describe(self.root_runtime, capacity)
+        if inference and not self.beatrice and self.policy.enabled:
+            inference.update(runtime=self.effective, runtimePreference=self.preference, autoQuality=self.auto_quality)
         self.info = {
             "status": "OK", "clientCapabilities": self.capabilities, "occupiedModelSlots": self.occupied,
             "unavailableModelSlots": self.unavailable,
-            "modelSlots": [slot.metadata if slot.beatrice else dict(slot.metadata, embedderOptions=list(self.embedders))
+            "modelSlots": [slot.metadata if slot.beatrice else dict(slot.metadata, embedderOptions=list(self.embedders),
+                                                        runtimes=self.runtime_choices(slot))
                            for slot in self.slots.values() if not (self.shared and slot.beatrice)], "modelSlotIndex": self.slot,
             "rvcBackend": "hybrid", "backendError": self.error,
             "pipelineInfo": {**info, **metrics, "backend": "hybrid", "ready": ready, "device": device,
                              "activeEmbedderOverride": getattr(self.engine, "embedder_key", None),
-                             "inference": describe_beatrice(self) if self.beatrice else self.policy.describe(self.root_runtime, capacity),
+                             "inference": inference,
                              "warmSlots": sorted((self.parent or self).warmed),
                              "sharedSwitch": bool(capacity and info.get("parallelMode") != "streams"),
                              "switchState": self.switch_state},

@@ -9,7 +9,7 @@ import numpy as np
 import onnx
 from onnx import TensorProto as T, helper, numpy_helper
 
-from hybrid.precision import convert, supports_decoder
+from hybrid.precision import convert, supports_decoder, phase64, waveform_tail
 
 
 def model(inputs, output, nodes, weights=()):
@@ -59,6 +59,159 @@ def types(data):
 
 
 class PrecisionTest(unittest.TestCase):
+    @unittest.skipUnless(find_spec("onnxruntime"), "ORT not installed")
+    def test_tail_slices_both_branches_after_full_phase(self):
+        import onnxruntime as ort
+
+        m = decoder()
+        m.ir_version = 9
+        m.metadata_props.add(key="metadata", value='{"samplingRate":48000}')
+        g = m.graph
+        del g.node[-1]
+        for port in g.input:
+            shape = {"feats": [1, 100, 1], "pitchf": [1, 1, 48000]}.get(port.name, [1])
+            port.CopyFrom(helper.make_tensor_value_info(port.name, T.FLOAT, shape))
+        g.output[0].CopyFrom(helper.make_tensor_value_info("audio", T.FLOAT, [48000]))
+        node = helper.make_node
+        latent, excitation = "/Mul_3_output_0", "/dec/Transpose_output_0"
+        g.initializer.append(numpy_helper.from_array(np.ones((1, 1, 1), np.float32), "one"))
+        g.node.extend([node("Transpose", ["feats"], [latent], perm=[0, 2, 1]),
+                       node("Identity", ["sin"], [excitation]),
+                       node("Conv", [latent, "one"], ["x0"], name="/dec/conv_pre/Conv", kernel_shape=[1])])
+        for i, (stride, down) in enumerate(zip((12, 10, 2, 2), (40, 4, 2, 1))):
+            name = f"weight{i}"
+            g.initializer.append(numpy_helper.from_array(np.ones((1, 1, stride), np.float32), name))
+            g.node.extend([
+                node("ConvTranspose", [f"x{i}", name], [f"u{i}"], strides=[stride], kernel_shape=[stride]),
+                node("Conv", [excitation, "one"], [f"e{i}"], name=f"/dec/noise_convs.{i}/Conv",
+                     strides=[down], kernel_shape=[1]),
+                node("Add", [f"u{i}", f"e{i}"], [f"x{i+1}"])])
+        g.node.extend([node("Gather", ["x4", "axis"], ["row"]), node("Gather", ["row", "axis"], ["audio"])])
+        rng = np.random.default_rng(130)
+        inputs = {p.name: rng.standard_normal([d.dim_value for d in p.type.tensor_type.shape.dim],
+                                               dtype=np.float32) for p in g.input}
+
+        def run(data):
+            session = ort.InferenceSession(data, providers=["CPUExecutionProvider"])
+            return session.run(None, inputs)[0]
+
+        full = m.SerializeToString()
+        np.testing.assert_allclose(run(waveform_tail(full, 60)), run(full)[-28800:], atol=1e-6)
+        with self.assertRaises(ValueError):
+            waveform_tail(full, 20)
+        next(n for n in g.node if n.name == "/dec/conv_pre/Conv").name = "other"
+        with self.assertRaisesRegex(ValueError, "layout"):
+            waveform_tail(m.SerializeToString(), 60)
+
+    def test_failed_tail_capture_retries_the_same_precision_first(self):
+        import os
+        from unittest.mock import patch
+        from hybrid import runtime
+
+        with patch.dict(os.environ, VC_HYBRID_PHASE64="1"), patch.object(
+                runtime, "_session", side_effect=[ValueError(), ("run", {})]) as build:
+            _, meta = runtime._ort("rvc", "model", 147840, "CUDA", None,
+                                   acceleration="graph", transform="d", waveform_frames=60)
+            self.assertEqual(meta["waveformFallback"], "ValueError")
+            first, second = build.call_args_list
+            self.assertEqual(first.args, second.args)
+            self.assertTrue(first.kwargs["precise"] and second.kwargs["precise"])
+            self.assertNotIn("waveform_frames", second.kwargs)
+
+    @unittest.skipUnless(find_spec("onnxruntime"), "ONNX Runtime required")
+    def test_parallel_phase_preserves_carries_and_resets_each_window(self):
+        import onnxruntime as ort
+        from hybrid.precision import _block_scan
+
+        shape = [1, "samples", 1]
+        x, y = [helper.make_tensor_value_info(key, T.DOUBLE, shape) for key in ("x", "y")]
+        graph = helper.make_graph([], "phase", [x], [y], [numpy_helper.from_array(np.int64(1), "axis")])
+        graph.node.extend(_block_scan(graph, helper.make_node("CumSum", ["x", "axis"], ["y"]), "scan_"))
+        data = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
+        onnx.checker.check_model(data)
+        session = ort.InferenceSession(data.SerializeToString(), providers=["CPUExecutionProvider"])
+        rng = np.random.default_rng(4)
+        for frames in (44, 60, 140, 44):
+            values = rng.integers(-100, 512, (1, 480 * frames, 1)).astype(np.float64) / 65536
+            result = session.run(None, {"x": values})[0]
+            np.testing.assert_array_equal(result, values.cumsum(axis=1))
+
+    def test_unknown_phase_layout_is_not_tiled(self):
+        data = decoder().SerializeToString()
+        self.assertEqual(phase64(data, blocked=True), phase64(data))
+
+    def test_only_sample_axis_of_known_export_is_tiled(self):
+        m = decoder()
+        prefix = "/dec/m_source/l_sin_gen/"
+        for port in (*m.graph.input, *m.graph.output):
+            port.type.tensor_type.shape.CopyFrom(
+                helper.make_tensor_value_info("sample", T.FLOAT, [1, 480, 1]).type.tensor_type.shape)
+        axis, _, first, last = m.graph.node[:4]
+        axis.attribute[0].t.CopyFrom(numpy_helper.from_array(np.int64(1)))
+        first.output[0] = last.input[0] = prefix + "Add_8_output_0"
+        last.name = prefix + "CumSum_1"
+        data = phase64(m.SerializeToString(), blocked=True)
+        self.assertEqual(types(data)["hybrid_phase64_carry"], T.DOUBLE)
+        self.assertEqual(sum(n.op_type == "CumSum" for n in onnx.load_from_string(data).graph.node), 3)
+        axis.attribute[0].t.CopyFrom(numpy_helper.from_array(np.int64(0)))
+        original = m.SerializeToString()
+        self.assertEqual(phase64(original, blocked=True), phase64(original))
+
+    def test_phase_defaults_and_compatibility(self):
+        import os
+        from unittest.mock import patch
+        from hybrid import runtime
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(runtime._phase_mode("rvc", "ORT", None), "auto")
+            self.assertEqual(runtime._phase_mode("rvc", "CUDA", None), "auto")
+            self.assertIsNone(runtime._phase_mode("vec", "CUDA", None))
+            self.assertIsNone(runtime._phase_mode("rvc", "ROCm", None))
+            args = ("rvc", "model", 9600, "CUDA", None)
+            with patch.object(runtime, "_session", side_effect=[ValueError(), ("run", {})]) as build:
+                run, meta = runtime._ort(*args, acceleration="graph")
+                self.assertEqual((run, meta["phase64Fallback"]), ("run", "ValueError"))
+                self.assertEqual(build.call_args_list[0].args, build.call_args_list[1].args)
+                self.assertTrue(build.call_args_list[0].kwargs["precise"])
+                self.assertFalse(build.call_args_list[1].kwargs.get("precise"))
+            os.environ["VC_HYBRID_PHASE64"] = "1"
+            with patch.object(runtime, "_session", side_effect=ValueError()) as build:
+                with self.assertRaises(ValueError):
+                    runtime._ort(*args)
+                build.assert_called_once()
+            os.environ["VC_HYBRID_PHASE64"] = "0"
+            self.assertIsNone(runtime._phase_mode("rvc", "CUDA", None))
+
+    def test_phase64_is_scoped_to_the_oscillator(self):
+        m = decoder()
+        m.graph.node.append(helper.make_node("CumSum", ["feats", "axis"], ["other"]))
+        data = phase64(m.SerializeToString())
+        dtypes = types(data)
+        self.assertEqual(sum(v == T.DOUBLE for v in dtypes.values()), 4)
+        for name in ("sum", "integral", "other", "audio"):
+            self.assertEqual(dtypes[name], T.FLOAT)
+        with self.assertRaises(ValueError):
+            phase64(data)
+        with self.assertRaises(ValueError):
+            phase64(pitch().SerializeToString())
+
+    def test_phase_is_part_of_decoder_cache_identity(self):
+        import os
+        from unittest.mock import patch
+        from hybrid.runtime import _graph_key
+        def keys():
+            return [_graph_key(name, device, Path(__file__), 9600, level) for name, device, level in (
+                ("rvc", "CUDA", None), ("rvc", "ORT", None), ("vec", "CUDA", None),
+                ("rvc", "CUDA", "d"), ("rvc", "CPU", None))]
+        with patch.dict(os.environ, VC_HYBRID_PHASE64="0"):
+            old = keys()
+        with patch.dict(os.environ, VC_HYBRID_PHASE64="1"):
+            self.assertEqual([a != b for a, b in zip(old, keys())], [True, True, False, True, False])
+            os.environ["VC_HYBRID_DECODER_TF32"] = "0"
+            strict = keys()
+            os.environ["VC_HYBRID_DECODER_TF32"] = "1"
+            self.assertEqual([a != b for a, b in zip(strict, keys())], [True, False, False, False, False])
+
     def test_untouched_stages_are_byte_identical(self):
         data = b"unchanged"
         for level, names in (("a", ["vec", "f0", "rvc"]), ("e", ["f0", "rvc"]), ("d", ["f0"])):
@@ -117,6 +270,15 @@ class PrecisionTest(unittest.TestCase):
             feed["pitchf"][:] = 547.265
             expected = ReferenceEvaluator(data).run(None, feed)[0].astype(np.float16).astype(np.float32)
             np.testing.assert_array_equal(ReferenceEvaluator(out).run(None, feed)[0], expected)
+
+    @unittest.skipUnless(find_spec("onnxruntime"), "ORT conversion tools not installed")
+    def test_double_accumulators_inside_mixed_decoder(self):
+        data = convert(decoder().SerializeToString(), "rvc", "d", double_phase=True)
+        dtypes = types(data)
+        self.assertEqual(dtypes["audio"], T.FLOAT)
+        self.assertEqual(dtypes["sin"], T.FLOAT16)
+        self.assertEqual(dtypes["vc_fp32_integral"], T.FLOAT)
+        self.assertEqual(sum(v == T.DOUBLE for v in dtypes.values()), 4)
 
     @unittest.skipUnless(find_spec("onnxruntime"), "ORT conversion tools not installed")
     def test_content_features_keep_public_ports(self):

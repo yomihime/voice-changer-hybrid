@@ -7,9 +7,9 @@ from time import perf_counter
 import numpy as np
 
 if __package__:
-    from .stream import Window, Timeline, coarse_pitch, decoder_pcm, CONTEXT, OVERLAP, CONTEXTS, OVERLAPS
+    from .stream import Window, Timeline, coarse_pitch, decoder_pcm, CONTEXT, OVERLAP, CONTEXTS, OVERLAPS, DECODER_HISTORY
 else:
-    from stream import Window, Timeline, coarse_pitch, decoder_pcm, CONTEXT, OVERLAP, CONTEXTS, OVERLAPS
+    from stream import Window, Timeline, coarse_pitch, decoder_pcm, CONTEXT, OVERLAP, CONTEXTS, OVERLAPS, DECODER_HISTORY
 
 
 @dataclass(frozen=True)
@@ -111,9 +111,7 @@ class Engine:
         finally:
             self.reset()
 
-    def _retrieve(self, features, pitch, options):
-        if not options.index_rate:
-            return features
+    def _neighbors(self, units):
         if not self.index_path:
             raise ValueError("An index is required for index mixing")
         if self._index is None:
@@ -124,14 +122,25 @@ class Engine:
             if hasattr(index, "make_direct_map"):
                 index.make_direct_map()
             self._index = index
-        _, ids = self._index.search(np.concatenate((features[:1], features[1::2])), 1)
+        _, ids = self._index.search(np.ascontiguousarray(units), 1)
         if (ids < 0).any():
             raise ValueError("No matching RVC index entry")
-        nearest = np.stack([self._index.reconstruct(int(i)) for i in ids[:, 0]])
-        ratio = np.full((len(features), 1), options.index_rate, dtype=np.float32)
-        if pitch is not None and options.protect < .5:
-            ratio[pitch < 1] *= options.protect
-        return features + (nearest.repeat(2, axis=0)[1:-1] - features) * ratio
+        batch = getattr(self._index, "reconstruct_batch", None)
+        return (batch(ids[:, 0]) if batch is not None else
+                np.stack([self._index.reconstruct(int(i)) for i in ids[:, 0]]))
+
+    @staticmethod
+    def _expand(units, nearest, pitch, options):
+        # Only protection needs a per-10 ms weight. Otherwise mix each
+        # 20 ms unit once, before the decoder's half-hop expansion.
+        if nearest is not None:
+            delta = nearest - units
+            if pitch is not None and options.protect < .5:
+                ratio = np.full((len(pitch), 1), options.index_rate, dtype=np.float32)
+                ratio[pitch < 1] *= options.protect
+                return units.repeat(2, axis=0)[1:-1] + delta.repeat(2, axis=0)[1:-1] * ratio
+            units = units + delta * np.float32(options.index_rate)
+        return units.repeat(2, axis=0)[1:-1]
 
     def _run(self, name, feed):
         result = np.asarray(self.runtime.run(name, feed), dtype=np.float32)
@@ -144,7 +153,8 @@ class Engine:
             raise RuntimeError("Closed stream")
         if pcm.dtype != np.int16 or pcm.ndim != 1:
             raise ValueError("Expected mono signed 16-bit PCM")
-        win = Window(len(pcm), options.extra, min(len(pcm), options.overlap))
+        win = Window(len(pcm), options.extra, min(len(pcm), options.overlap),
+                     getattr(self.runtime, "history", DECODER_HISTORY))
         try:
             return self._convert(pcm, win, options)
         except Exception:
@@ -157,13 +167,16 @@ class Engine:
         feed = {"waveform": state.audio[None, -win.pitch_window * 160:],
                 "threshold": np.array([options.rmvpe_threshold], np.float32)}
         bridge = getattr(self.runtime, "gpu_pitch", None)
-        resident = bridge(feed, win, options.pitch) if bridge and not options.index_rate else None
+        resident = bridge(feed, win, options.pitch, state) if bridge and not options.index_rate else None
+        if resident is None and state.device_pitch is not None:
+            state.device_pitch.sync_history(state.pitch, upload=False)
+            state.device_pitch = None
         hz = None if resident is not None else state.update_pitch(self._run("f0", feed), options.pitch)
         return hz, resident, perf_counter() - start
 
     def _convert(self, pcm, win, options):
         start = perf_counter()
-        lengths = win.graph_frames, win.decoder_graph_frames, win.pitch_graph_frames
+        lengths = win.graph_frames, win.decoder_graph_frames, win.pitch_graph_frames, win.waveform
         if lengths != self._frames:
             self.reset()
             self._frames = None
@@ -191,15 +204,20 @@ class Engine:
         try:
             bridge = getattr(self.runtime, "gpu_features", None)
             resident = bridge(state.audio[None]) if bridge and not options.index_rate else None
+            download = getattr(self.runtime, "index_units", None)
+            tail = download(state.audio[None]) if download and options.index_rate else None
             if resident is None:
-                units = self._run("vec", {"audio": state.audio[None]})
-                if units.shape != (1, win.full // 2, 768):
-                    raise ValueError("Expected ContentVec layer 12 with 768 channels")
-                # Each pair straddles a 20 ms unit boundary. Keep the same 10 ms
-                # phase in CUDA expansion and the optional index lookup.
-                units = units[0, -(win.decoded // 2 + 1):]
-                features = np.repeat(units, 2, axis=0)[1:-1]
+                if tail is None:
+                    units = self._run("vec", {"audio": state.audio[None]})
+                    if units.shape != (1, win.full // 2, 768):
+                        raise ValueError("Expected ContentVec layer 12 with 768 channels")
+                    units = units[0, -(win.decoded // 2 + 1):]
+                else:
+                    units = tail
             encoded = perf_counter()
+            # FAISS only depends on ContentVec. Do not wait for RMVPE here.
+            nearest = self._neighbors(units) if options.index_rate else None
+            searched = perf_counter()
         except BaseException:
             if future is not None:
                 future.exception()
@@ -211,7 +229,7 @@ class Engine:
                                          else self._analyze_pitch(state, win, options))
         pitched = perf_counter()
         feed = {
-            "feats": resident if resident is not None else self._retrieve(features, hz, options)[None],
+            "feats": resident if resident is not None else self._expand(units, nearest, hz, options)[None],
             "p_len": np.array([win.decoded], np.int64),
             "sid": np.array([options.speaker], np.int64),
         }
@@ -220,26 +238,31 @@ class Engine:
         if gpu_pitch is not None:
             feed.update(gpu_pitch.feed)
         if self._external:
-            feed.update(state.sources(hz, gpu_pitch.phase_sum if gpu_pitch is not None else None))
+            feed.update(state.sources(hz, gpu_pitch.phase_sums if gpu_pitch is not None else None))
         ready = perf_counter()
         decoded = self._run("rvc", feed)
         inferred = perf_counter()
         if not state.raw.any():
             decoded = np.zeros_like(decoded)
-        wet = state.join(decoder_pcm(decoded, win.decoded), options.rms_mix, options.volume_mode)
+        generated = getattr(self.runtime, "waveform_frames", None) or win.decoded
+        wet = state.join(decoder_pcm(decoded, generated), options.rms_mix, options.volume_mode)
         if not np.isfinite(wet).all():
             raise ValueError("Invalid output")
         pcm_out = np.clip(np.rint(wet * 32768.), -32768, 32767).astype(np.int16)
         end = perf_counter()
         timings = {
             "prepare": prep - start, "features": encoded - prep, "pitch": pitch_time, "front": pitched - prep,
+            "index": searched - encoded if options.index_rate else 0.,
             "condition": ready - pitched, "decode": inferred - ready, "output": end - inferred,
             "total": end - start,
         }
         self.last = {
             "endSample": state.position, "historyFrames": state.pitch.size,
-            "decodedFrames": win.decoded, "solaOffset": state.offset,
+            "decodedFrames": win.decoded, "decoderHistoryMs": (win.decoded - win.hop) * 10,
+            "waveformFrames": generated,
+            "solaOffset": state.offset, "wsola": state.wsola,
             "gpuFeatures": resident is not None,
+            "indexDownloadBytes": tail.nbytes if tail is not None else None,
             "gpuPitch": gpu_pitch is not None, "parallelFront": parallel,
             "voicedFrames": (gpu_pitch.voiced if gpu_pitch is not None else
                              int(np.count_nonzero(hz[-win.hop:] > 0)) if hz is not None else 0),

@@ -15,9 +15,20 @@ SEARCH = 576
 # Prefer the middle of the search interval when several pitch periods
 # correlate similarly. A unique strong peak can still win at either end.
 SOLA_COST = .25 * np.abs(np.linspace(-1., 1., SEARCH + 1))
+# Near silence a tiny change can pick a different pitch period and move
+# the next several tails. Re-anchor only after 60 ms on both sides.
+# Check peaks separately so short attacks still use the correlation.
+QUIET_POWER = 10 ** (-48 / 10)
+QUIET_PEAK = 10 ** (-35 / 20)
+WSOLA_WINDOW = np.hanning(2 * HOP).astype(np.float32)
+WSOLA_RADIUS = 3 * 48
+WSOLA_STEP = 2 * 48
 # A 20 ms feature hop separates the expanded unit grid from the input end.
 ENVELOPE_LAG = 2 * HOP
 DECODER_HISTORY = 400 * 48
+# A/E/D/F/G caps across RVC runtimes. Smaller extra windows still take priority.
+TIER_HISTORY_MS = {"A": 9960, "E": 2960, "D": 1600, "F": 800, "G": 400}
+CUDA_HISTORY_MS = TIER_HISTORY_MS  # Compatibility with earlier tooling.
 CONTEXT = 3000 * 48
 # The decoder sees 80 ms more than its graph length. Reserve 40 ms
 # extra so that 100 ms fades + 12 ms of SOLA search always fit.
@@ -43,6 +54,7 @@ class Window:
     block: int
     extra: int = CONTEXT
     overlap: int = OVERLAP
+    history: int = DECODER_HISTORY
 
     def __post_init__(self):
         if self.extra not in CONTEXTS or self.overlap not in OVERLAPS:
@@ -56,7 +68,7 @@ class Window:
 
     @property
     def graph_frames(self):
-        # The feature and pitch stages see the full requested context.
+        # The feature stage sees the full requested context.
         return self.block + self.extra - GRAPH_PREFIX + FADE_RESERVE
 
     @property
@@ -67,11 +79,23 @@ class Window:
     @property
     def decoder_graph_frames(self):
         # Keep the long content window independent of the bounded decoder.
-        return min(self.graph_frames, self.block + DECODER_HISTORY - 8 * HOP)
+        return min(self.graph_frames, self.block + self.history - 8 * HOP)
 
     @property
     def decoded(self):
         return self.decoder_graph_frames // HOP + 8
+
+    @property
+    def waveform(self):
+        # Keep 400 ms before each packet, independent of the much longer
+        # conditioning window. Covers 100 ms fade, search, RMS and conv margins.
+        return min(self.decoded, self.hop + DECODER_HISTORY // HOP)
+
+    @property
+    def phase_anchor(self):
+        # Nearest 10 ms boundary to the nominal overlap midpoint. The previous
+        # window contains the same instant exactly one block further right.
+        return self.decoded - self.hop - (self.overlap + SEARCH + HOP) // (2 * HOP)
 
     @property
     def pitch_graph_frames(self):
@@ -90,10 +114,10 @@ def coarse_pitch(hz):
     return np.rint(np.clip(bins, 1, 255)).astype(np.int64)
 
 
-def match_level(wet, dry, mix):
-    """Interpolate local RMS ratios on the aligned grid. Never boost silence."""
+def match_level(wet, dry, mix, *, start=0):
+    """Keep the full RMS history but interpolate only the requested samples."""
     if mix == 1:
-        return wet
+        return wet[start:]
     def envelope(x):
         frames = x.reshape(-1, HOP)
         power = (frames * frames).mean(axis=1)
@@ -102,7 +126,8 @@ def match_level(wet, dry, mix):
     ratio = np.clip(src / np.maximum(dst, 1e-4), 0., 4.)
     ratio[dst < 1e-4] = np.minimum(1., ratio[dst < 1e-4])
     centers = (np.arange(len(src)) + .5) * HOP
-    return wet * np.interp(np.arange(len(wet)), centers, ratio ** (1 - mix)).astype(np.float32)
+    gain = np.interp(np.arange(start, len(wet)), centers, ratio ** (1 - mix))
+    return wet[start:] * gain.astype(np.float32)
 
 
 @lru_cache(maxsize=2)
@@ -133,6 +158,55 @@ def decoder_pcm(decoded, frames):
     return output.reshape(-1)
 
 
+def _similarity(x, y):
+    return np.dot(x, y) / max(1e-14, np.sqrt(np.dot(x, x) * np.dot(y, y)))
+
+
+def _repair_overlap(tail, search, offset):
+    """Return a local WSOLA correction or None. Never move the next packet."""
+    size = len(tail)
+    if size < 4 * HOP:
+        return None
+    head = search[offset:offset + size]
+    center = slice(size // 2 - 2 * HOP, size // 2 + 2 * HOP)
+    target = tail[center]
+    if min(np.dot(tail, tail), np.dot(head, head)) <= size * 1e-5:
+        return None
+    similarity = _similarity(target, head[center])
+    if not .15 <= similarity < .75:
+        return None
+
+    # Match 20 ms grains every 10 ms. Constrain both drift from SOLA and
+    # the jump from the preceding grain, including at either search edge.
+    repaired = np.zeros_like(head)
+    weights = np.zeros_like(head)
+    last = offset
+    width = len(WSOLA_WINDOW)
+    for start in range(0, size - width + 1, HOP):
+        end = start + width
+        grain = tail[start:end]
+        lo = max(0, offset - WSOLA_RADIUS, last - WSOLA_STEP)
+        hi = min(SEARCH, offset + WSOLA_RADIUS, last + WSOLA_STEP)
+        area = search[start + lo:end + hi]
+        corr = np.correlate(area, grain, mode="valid")
+        power = np.concatenate(([0.], np.cumsum(area * area, dtype=np.float64)))
+        energy = (power[width:] - power[:-width]) * np.dot(grain, grain)
+        score = corr / np.sqrt(np.maximum(energy, 1e-18))
+        lag = np.arange(lo, hi + 1)
+        score -= .08 * np.abs(lag - last) / WSOLA_STEP + .10 * np.abs(lag - offset) / WSOLA_RADIUS
+        last = lo + int(np.argmax(score))
+        repaired[start:end] += search[start + last:end + last] * WSOLA_WINDOW
+        weights[start:end] += WSOLA_WINDOW
+
+    # Keep the original at the edges and in any partial final grain.
+    repaired += head * (1 - weights)
+    if _similarity(target, repaired[center]) < similarity + .06:
+        return None
+    if np.max(np.abs(np.diff(repaired))) > 1.1 * np.max(np.abs(np.diff(head))):
+        return None
+    return repaired
+
+
 class Timeline:
     def __init__(self, window, seed):
         self.window = window
@@ -141,12 +215,14 @@ class Timeline:
         self.raw = np.zeros(window.full * HOP + len(FIR) - 1, np.float32)
         self.audio = np.zeros(window.full * 160, np.float32)
         self.pitch = np.zeros(window.full, np.float32)
+        self.device_pitch = None
         self.tail = None
         self.offset = 0
+        self.wsola = False
         self.rng = np.random.default_rng(seed)
         self.noise = None
         self.excitation = None
-        self.phase = 0.
+        self.anchor_phase = None
 
     def push(self, pcm):
         n = self.window.block
@@ -172,7 +248,7 @@ class Timeline:
         aligned = self.pitch[-self.window.decoded - PITCH_LAG:-PITCH_LAG]
         return aligned * np.float32(2 ** (semitones / 12))
 
-    def sources(self, hz, phase_sum=None):
+    def sources(self, hz, phase_sums=None):
         """Explicit sources only for graphs prepared with the streaming converter."""
         frames = self.window.decoded
         hop = self.window.hop
@@ -185,22 +261,34 @@ class Timeline:
             block = self.window.block
             self.excitation[:, :-block] = self.excitation[:, block:]
             self.excitation[:, -block:] = self.rng.standard_normal((1, block, 1), dtype=np.float32)
-        phase = np.full((1, 1, 1), self.phase * 2 * pi, np.float32)
-        if phase_sum is None:
-            phase_sum = float(hz[:hop].sum(dtype=np.float64))
-        self.phase = (self.phase + phase_sum / 100) % 1.
+        # RMVPE revises the overlapping history on each block. Subtract its
+        # current lead-in so those revisions do not shift phase at the join.
+        if phase_sums is None:
+            a = self.window.phase_anchor
+            lead = float(hz[:a].sum(dtype=np.float64))
+            step = float(hz[a:a + hop].sum(dtype=np.float64))
+        else:
+            lead, step = phase_sums
+        anchor = self.anchor_phase
+        if anchor is None:
+            anchor = lead / 100
+        start = (anchor - lead / 100) % 1.
+        self.anchor_phase = (anchor + step / 100) % 1.
+        phase = np.full((1, 1, 1), start * 2 * pi, np.float32)
         return dict(noise=self.noise, excitation=self.excitation, phase=phase)
 
     def join(self, decoded, mix, mode="rms"):
         n = self.window.block
-        if decoded.size != self.window.decoded * HOP:
+        if decoded.size not in (self.window.decoded * HOP, self.window.waveform * HOP):
             raise ValueError("Expected a 48 kHz RVC v2 window")
         overlap = self.window.overlap
         wet = decoded.reshape(-1)
         if mode == "rms":
             lag = DELAY + ENVELOPE_LAG
             reference = self.raw[-decoded.size - lag:-lag]
-            wet = match_level(wet, reference, mix)
+            # Samples before the search window affect the envelope but cannot
+            # enter the crossfade, this packet or the next packet's tail.
+            wet = match_level(wet, reference, mix, start=wet.size - n - overlap - SEARCH)
         elif mode == "sqrt":
             end = len(self.raw) - overlap
             dry = self.raw[end - n:end]
@@ -212,18 +300,28 @@ class Timeline:
         if self.tail is not None:
             # Normalized SOLA, once per block. Retain the unweighted tail.
             search = candidate[:overlap + SEARCH]
-            corr = np.correlate(search, self.tail, mode="valid")
-            power = np.concatenate(([0.], np.cumsum(search * search, dtype=np.float64)))
-            energy = np.maximum(power[overlap:] - power[:-overlap], 1e-10)
             tail_energy = np.dot(self.tail, self.tail)
-            if tail_energy > 1e-8 and corr.max() > 0:
-                score = corr / np.sqrt(energy) - np.sqrt(tail_energy) * SOLA_COST
-                score[corr <= 0] = -np.inf
-                offset = int(np.argmax(score))
+            if (overlap >= 60 * 48 and tail_energy < overlap * QUIET_POWER
+                    and np.dot(search, search) < search.size * QUIET_POWER
+                    and np.max(np.abs(self.tail)) < QUIET_PEAK and np.max(np.abs(search)) < QUIET_PEAK):
+                offset = SEARCH // 2
+            elif tail_energy > 1e-8:
+                corr = np.correlate(search, self.tail, mode="valid")
+                if corr.max() > 0:
+                    power = np.concatenate(([0.], np.cumsum(search * search, dtype=np.float64)))
+                    energy = np.maximum(power[overlap:] - power[:-overlap], 1e-10)
+                    score = corr / np.sqrt(energy) - np.sqrt(tail_energy) * SOLA_COST
+                    score[corr <= 0] = -np.inf
+                    offset = int(np.argmax(score))
         block = candidate[offset:offset+n].copy()
+        self.wsola = False
         if self.tail is None:
             block[:overlap] *= self.fade
         else:
+            repaired = _repair_overlap(self.tail, search, offset)
+            if repaired is not None:
+                block[:overlap] = repaired
+                self.wsola = True
             block[:overlap] = self.tail * (1 - self.fade) + block[:overlap] * self.fade
         self.tail = candidate[offset+n:offset+n+overlap].copy()
         self.offset = offset

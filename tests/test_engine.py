@@ -17,7 +17,7 @@ class Sessions:
     def info(self):
         return {"stages": {"rvc": {"inputs": {"noise": []}}}}
 
-    def configure(self, frames, decoder_frames, pitch_frames):
+    def configure(self, frames, decoder_frames, pitch_frames, waveform_frames):
         from hybrid.stream import CONTEXTS
         self.window = next(w for n in BLOCKS for extra in CONTEXTS
                            if (w := Window(n, extra)).graph_frames == frames and w.decoder_graph_frames == decoder_frames
@@ -92,6 +92,55 @@ class SingleStream(unittest.TestCase):
         self.engine.process(signal, Options(index_rate=1, rmvpe_threshold=.3))
         self.assertAlmostEqual(self.sessions.threshold, .3)
         np.testing.assert_array_equal(self.sessions.feed["feats"][0], features)
+        units = self.sessions.run("vec", {})[0, -(win.decoded // 2 + 1):].astype(np.float32)
+        self.sessions.index_units = lambda audio: units
+        requests = []
+        def batch(rows):
+            requests.append(rows)
+            return np.stack([self.engine._index.reconstruct(row) for row in rows])
+        self.engine._index.reconstruct_batch = batch
+        self.engine.process(signal, Options(index_rate=.5, protect=.33))
+        np.testing.assert_array_equal(requests[0], units[:, 0])
+        self.assertEqual(self.engine.last["indexDownloadBytes"], units.nbytes)
+        np.testing.assert_array_equal(self.sessions.feed["feats"][0], features)
+        self.sessions.index_units = lambda audio: self.fail("Unexpected index download")
+        self.engine.process(signal)
+        self.assertIsNone(self.engine.last["indexDownloadBytes"])
+
+    def test_index_blend_matches_expanded_reference(self):
+        rng = np.random.default_rng(7)
+        for block in BLOCKS:
+            n = Window(block).decoded
+            units, nearest = rng.standard_normal((2, n // 2 + 1, 768), dtype=np.float32)
+            pitch = rng.integers(0, 2, n).astype(np.float32) * 220
+            x, y = [a.repeat(2, axis=0)[1:-1] for a in (units, nearest)]
+            for protect in (0., .33, .5):
+                options = Options(index_rate=.43, protect=protect)
+                ratio = np.full((n, 1), options.index_rate, dtype=np.float32)
+                if protect < .5:
+                    ratio[pitch < 1] *= protect
+                expected = x + (y - x) * ratio
+                actual = self.engine._expand(units, nearest, pitch, options)
+                np.testing.assert_array_equal(actual, expected)
+
+    def test_search_does_not_wait_for_pitch(self):
+        self.sessions.parallel_front = True
+        searched = threading.Event()
+        run = self.sessions.run
+
+        def delayed(name, feed):
+            if name == "f0":
+                self.assertTrue(searched.wait(5))
+            return run(name, feed)
+
+        def neighbors(units):
+            searched.set()
+            return units
+
+        self.sessions.run = delayed
+        self.engine._neighbors = neighbors
+        self.engine.process(np.zeros(9600, np.int16), Options(index_rate=.5, protect=.33))
+        self.assertTrue(searched.is_set())
 
     def test_aligned_pitch_for_long_and_short_blocks(self):
         for block in BLOCKS:
@@ -170,6 +219,50 @@ class SingleStream(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Options(**kwargs)
 
+    def test_wsola_repairs_only_the_overlap_and_preserves_the_packet_clock(self):
+        from hybrid.stream import OVERLAPS, _similarity
+
+        for overlap in OVERLAPS:
+            win = Window(9600, overlap=overlap)
+            state = Timeline(win, 0)
+            decoded = np.random.default_rng(1).normal(0, .05, win.decoded * HOP).astype(np.float32)
+            start = len(decoded) - win.block - overlap - SEARCH // 2
+            head = decoded[start:start + overlap]
+            tail = head.copy()
+            middle = overlap // 2
+            if overlap >= 3 * HOP:
+                tail[middle-HOP:middle+HOP] = head[middle-HOP+10:middle+HOP+10]
+            state.tail = tail
+            y = state.join(decoded, 0, "off")
+            self.assertEqual(state.wsola, overlap >= 4 * HOP)
+            self.assertEqual(len(y), win.block)
+            if state.wsola:
+                self.assertEqual(state.offset, SEARCH // 2)
+                baseline = tail * (1 - state.fade) + head * state.fade
+                center = slice(middle - HOP, middle + HOP)
+                self.assertGreater(_similarity(y[center], tail[center]),
+                                   _similarity(baseline[center], tail[center]))
+                self.assertEqual(y[overlap-1], baseline[-1])
+            origin = start - SEARCH // 2 + state.offset
+            np.testing.assert_array_equal(y[overlap:], decoded[origin+overlap:origin+win.block])
+            np.testing.assert_array_equal(state.tail, decoded[origin+win.block:origin+win.block+overlap])
+            state.join(np.zeros_like(decoded), 0, "off")
+            self.assertFalse(state.wsola)
+
+    def test_wsola_skips_quiet_unrelated_and_already_matched_audio(self):
+        from hybrid.stream import _repair_overlap
+
+        search = np.random.default_rng(9).normal(0, .04, OVERLAP + SEARCH).astype(np.float32)
+        for offset in (0, SEARCH // 2, SEARCH):
+            head = search[offset:offset+OVERLAP]
+            for tail in (head, -head, np.roll(head, 91), head * .001):
+                self.assertIsNone(_repair_overlap(tail, search, offset))
+            tail = head.copy()
+            tail[1600:2500] = head[1610:2510] if offset == 0 else head[1590:2490]
+            result = _repair_overlap(tail, search, offset)
+            self.assertIsNotNone(result)
+            self.assertEqual(result.shape, tail.shape)
+
     def test_default_context_covers_three_seconds_before_overlap(self):
         self.assertEqual((Options().extra, Options().overlap), (144000, 4080))
         for block in BLOCKS:
@@ -205,6 +298,27 @@ class SingleStream(unittest.TestCase):
         state.tail = decoded[start:start + win.overlap].copy()
         state.join(decoded, 1.)
         self.assertEqual(state.offset, 23)
+
+    def test_short_waveform_preserves_rms_search_and_overlap(self):
+        from hybrid.stream import CUDA_HISTORY_MS
+        rng = np.random.default_rng(269)
+        for block in (1920, 9600, 48000):
+            for tier, history in CUDA_HISTORY_MS.items():
+                win = Window(block, 480000, min(block, 4800), history * 48)
+                self.assertEqual(win.waveform, win.hop + 40)
+                self.assertEqual(win.waveform == win.decoded, tier == "G")
+                full, short = Timeline(win, 1), Timeline(win, 1)
+                for mode in ("rms", "off", "sqrt"):
+                    x = rng.integers(-20000, 20000, size=block, dtype=np.int16)
+                    full.push(x)
+                    short.push(x)
+                    y = rng.standard_normal(win.decoded * HOP, dtype=np.float32)
+                    a = full.join(y, .5, mode)
+                    b = short.join(y[-win.waveform * HOP:], .5, mode)
+                    np.testing.assert_array_equal(a, b)
+                    np.testing.assert_array_equal(full.tail, short.tail)
+                    self.assertEqual(full.offset, short.offset)
+        self.assertEqual(Window(9600, 7680).waveform, 32)
 
     def test_rms_reference_tracks_feature_grid_without_adding_output_delay(self):
         win = Window(9600)
@@ -251,6 +365,56 @@ class SingleStream(unittest.TestCase):
         self.assertEqual(timeline.sources(pitch)["phase"].item(), 0)
         self.assertAlmostEqual(timeline.sources(pitch)["phase"].item(), 2 * np.pi * .56, places=5)
 
+    def test_revised_pitch_preserves_phase_at_overlap(self):
+        from hybrid.stream import CONTEXTS, OVERLAPS
+        for block in BLOCKS:
+            for overlap in OVERLAPS:
+                for extra in (min(CONTEXTS), max(CONTEXTS)):
+                    win = Window(block, extra, overlap)
+                    a = win.phase_anchor
+                    self.assertGreaterEqual(a, 0)
+                    self.assertLessEqual(a + win.hop, win.decoded)
+                    self.assertLessEqual(abs((win.decoded - win.hop - a) * HOP
+                                             - (overlap + SEARCH) / 2), HOP / 2)
+        win = Window(9600)
+        a = win.phase_anchor
+        state = Timeline(win, 1)
+        previous = np.linspace(122, 241, win.decoded, dtype=np.float32)
+        current = np.roll(previous, -win.hop)
+        current[:a] += 2.5
+        state.sources(previous)
+        phase = state.sources(current)["phase"].item()
+        expected = previous[:a + win.hop].sum(dtype=np.float64) / 100
+        actual = phase / (2 * np.pi) + current[:a].sum(dtype=np.float64) / 100
+        self.assertAlmostEqual((expected - actual + .5) % 1, .5, places=6)
+
+    def test_sola_centers_only_sustained_quiet_without_transients(self):
+        for ms, peak, expected in ((85, 0, SEARCH // 2), (40, 0, 23), (85, .02, 23)):
+            win = Window(9600, overlap=ms * 48)
+            state = Timeline(win, 0)
+            signal = np.random.default_rng(43).normal(0, .0002, win.decoded * HOP).astype(np.float32)
+            search = signal[-win.block - win.overlap - SEARCH:]
+            search[80] = peak
+            state.tail = search[23:23 + win.overlap].copy()
+            state.join(signal, 0, "off")
+            self.assertEqual(state.offset, expected)
+
+    def test_quiet_periods_do_not_propagate_a_shift_into_the_next_phrase(self):
+        win = Window(9600)
+        rng = np.random.default_rng(100)
+        quiet = rng.uniform(-.005, .005, win.decoded * HOP).astype(np.float32)
+        search = quiet[-win.block - win.overlap - SEARCH:]
+        onset = rng.uniform(-.2, .2, len(quiet)).astype(np.float32)
+        for shift in (40, SEARCH - 40):
+            state = Timeline(win, 0)
+            state.tail = search[shift:shift + win.overlap].copy()
+            state.join(quiet, 1.)
+            self.assertEqual(state.offset, SEARCH // 2)
+            start = len(onset) - win.block - win.overlap - SEARCH // 2
+            onset[start:start + win.overlap] = state.tail
+            state.join(onset, 1.)
+            self.assertEqual(state.offset, SEARCH // 2)
+
     def test_failure_cannot_leak_history(self):
         signal = np.full(9600, 5000, np.int16)
         first = self.engine.process(signal)
@@ -277,6 +441,18 @@ class SingleStream(unittest.TestCase):
         for pcm in (np.zeros(9600), np.zeros(9601, np.int16), np.zeros((5760, 1), np.int16)):
             with self.assertRaises(ValueError):
                 self.engine.process(pcm)
+
+    def test_sola_uses_identical_rms_samples_including_search_and_tail(self):
+        rng = np.random.default_rng(91)
+        for size in BLOCKS:
+            for extra in (7680, 144000):
+                win = Window(size, extra, min(size, OVERLAP))
+                wet, dry = rng.standard_normal((2, win.decoded * HOP), dtype=np.float32)
+                start = wet.size - size - win.overlap - SEARCH
+                for mix in (0., .5, 1.):
+                    expected = match_level(wet, dry, mix)[start:]
+                    result = match_level(wet, dry, mix, start=start)
+                    np.testing.assert_array_equal(result, expected)
 
     def test_fir_and_gain(self):
         for freq in (400., 12000.):

@@ -46,7 +46,8 @@ class Devices(unittest.TestCase):
         self.enterContext(patch.object(cuda_binding, "cuda_runtime", return_value=self.dll))
         self.specialize = self.enterContext(patch.object(cuda_binding, "specialize",
                                               side_effect=lambda path, *args: (str(path), False)))
-        self.convert = self.enterContext(patch.object(precision, "convert", side_effect=lambda data, *args: data))
+        self.convert = self.enterContext(patch.object(
+            precision, "convert", side_effect=lambda data, *args, double_phase=False: data))
 
     def current(self):
         return getattr(self.local, "ordinal", 0)
@@ -108,6 +109,25 @@ class Devices(unittest.TestCase):
             rt.reuse_from(source, None)
         rt.configure(9600)
         return rt
+
+    def test_ultra_decoder_math_isolated_across_profiles_and_cards(self):
+        with patch.dict(os.environ, VC_HYBRID_PHASE64="0"):
+            os.environ.pop("VC_HYBRID_DECODER_TF32", None)
+            ultra = self.load("cuda-all")
+            self.assertEqual([s["disableTF32"] for s in ultra.info()["stages"].values()],
+                             [False, False, True])
+            quality = self.load("cuda-all-e", ultra)
+            self.assertFalse(quality.info()["stages"]["rvc"]["reused"])
+            self.assertFalse(quality.info()["stages"]["rvc"]["disableTF32"])
+            second = self.load("mix-g1a-g1a-g1a")
+            self.assertTrue(second.info()["stages"]["rvc"]["disableTF32"])
+            mixed = self.load("mix-g0a-g1a-g1a", second)
+            self.assertFalse(mixed.info()["stages"]["rvc"]["disableTF32"])
+            self.assertFalse(mixed.info()["stages"]["rvc"]["reused"])
+            os.environ["VC_HYBRID_DECODER_TF32"] = "1"
+            override = self.load("cuda-all", ultra)
+            self.assertFalse(override.info()["stages"]["rvc"]["disableTF32"])
+            self.assertFalse(override.info()["stages"]["rvc"]["reused"])
 
     def test_cross_card_uses_host_features_and_same_card_keeps_local_copies(self):
         for profile, local in (("mix-g1e-g0f-g0d", False), ("mix-g1e-g0g-g1d", True)):
@@ -176,6 +196,8 @@ class Devices(unittest.TestCase):
             result = self.session(*args, **kwargs)
             if result.get_outputs()[0].name == "pitchf":
                 result.get_inputs.return_value.append(SimpleNamespace(name="vc_f0_control", type="tensor(float)"))
+                result.get_inputs.return_value.append(SimpleNamespace(name="vc_f0_history", type="tensor(float)",
+                                                                      shape=[1, 996]))
             return result
 
         self.ort.InferenceSession.side_effect = session
@@ -196,12 +218,25 @@ class Devices(unittest.TestCase):
         self.assertIsNot(rt._pitch[1], child.runtime._pitch[1])
         np.testing.assert_array_equal(rt._pitch[1].control[0], 1.)
         np.testing.assert_array_equal(child.runtime._pitch[1].control[0], .5)
+        self.assertIsNot(rt._pitch[1].history.tensor, child.runtime._pitch[1].history.tensor)
+        self.assertEqual(engine.last["decoderHistoryMs"], 2960)
+        np.testing.assert_array_equal(np.flatnonzero(rt._pitch[1].control[3]), np.arange(741, 1032))
+        np.testing.assert_array_equal(np.flatnonzero(rt._pitch[1].control[1]), np.arange(1032, 1052))
+        child.process(pcm, Options(overlap=40 * 48))
+        np.testing.assert_array_equal(np.flatnonzero(child.runtime._pitch[1].control[1]), np.arange(1034, 1054))
+        np.testing.assert_array_equal(np.flatnonzero(rt._pitch[1].control[1]), np.arange(1032, 1052))
         bound.result.numpy.assert_not_called()
         bound.extra["vc_f0_stats"].numpy.assert_called()
-        for tensor in ("vc_f0_bins64", "vc_f0_hz"):
+        for tensor in ("vc_f0_bins64", "vc_f0_hz", "vc_f0_raw"):
             bound.extra[tensor].numpy.assert_not_called()
+        history = rt._pitch[1].history.tensor
+        history.update_inplace.assert_called_once()
+        engine.reset()
+        engine.process(pcm)
+        self.assertEqual(history.update_inplace.call_count, 2)
+        np.testing.assert_array_equal(history.update_inplace.call_args.args[0], 0.)
         engine.process(np.zeros(19200, np.int16))
-        self.assertFalse(engine.last["gpuPitch"])
+        self.assertTrue(engine.last["gpuPitch"])
         self.assertTrue(engine.last["gpuFeatures"])
         self.assertEqual(self.current(), 0)
 
@@ -240,6 +275,10 @@ class Devices(unittest.TestCase):
         self.assertEqual([s["reused"] for s in changed.info()["stages"].values()], [False, True, False])
         self.assertEqual([call.args[1:] for call in self.convert.call_args_list],
                          [("vec", "e"), ("rvc", "d"), ("vec", "e"), ("rvc", "d")])
+        self.assertEqual([call.kwargs.get("double_phase", False) for call in self.convert.call_args_list],
+                         [False, True, False, True])
+        self.assertTrue(mixed.info()["stages"]["rvc"]["phase64"])
+        self.assertNotIn("phase64Fallback", changed.info()["stages"]["rvc"])
         self.assertEqual(changed.info()["parallelMode"], "threads")
         with patch.object(precision, "supports_decoder", return_value=True):
             child = changed.fork(self.root / "other.onnx")

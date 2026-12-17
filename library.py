@@ -19,13 +19,58 @@ CAN_IMPORT = find_spec("onnx") is not None
 CAN_UPLOAD_ICON = find_spec("PIL") is not None
 
 
+def _inspect_pth(source):
+    from data.ModelSlot import RVCModelSlot
+    from model_converter.rvc.codec import load_checkpoint
+    from model_converter.rvc.export import inference_model
+
+    try:
+        cpt, meta = load_checkpoint(source)
+        if meta["embChannels"] != 768 or cpt["config"][2] != 192:
+            raise ValueError("Unsupported RVC model")
+        # Validate the entire state dict before committing an imported slot.
+        net = inference_model(cpt, False, meta)
+        count = net.emb_g.num_embeddings
+        return RVCModelSlot(modelFile=source.name, samplingRate=meta["samplingRate"],
+                            f0=meta["f0"], modelType=meta["modelType"], embChannels=768,
+                            embOutputLayer=12, useFinalProj=False,
+                            speakers={i: f"#{i}" for i in range(count if count <= 256 else 1)})
+    except Exception as exc:
+        raise LibraryError("invalid_model") from exc
+
+
 def checkpoint_exporter():
     python = os.environ.get("VC_HYBRID_EXPORT_PYTHON")
+    if not python and os.environ.get("VC_HYBRID_VARIANT", "").startswith("torch-"):
+        python = sys.executable
+    if not python and os.environ.get("VC_HYBRID_ROCM") == "1":
+        if __package__:
+            from . import rocm
+        else:
+            import rocm
+        if rocm.use_hip():
+            python = sys.executable
     script = Path(__file__).with_name("prepare.py").resolve()
     if not (CAN_IMPORT and python and script.is_file() and Path(python).is_absolute()
             and Path(python).is_file() and (script.parents[1] / "server/model_converter/rvc/export.py").is_file()):
         return None
     return [python, "-I", "-B", "-X", "utf8", str(script), "--checkpoint"]
+
+
+def inspect_external(source):
+    import tempfile
+    from data.ModelSlot import RVCModelSlot
+    command = checkpoint_exporter()
+    require(command, "pth_export_unavailable", 409)
+    with tempfile.TemporaryDirectory(dir=source.parent) as temp:
+        out = Path(temp) / "model.json"
+        try:
+            subprocess.run([*command[:-1], "--inspect", "--", str(source.resolve()), str(out.resolve())],
+                           check=True, timeout=90, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return RVCModelSlot(**json.loads(out.read_bytes()))
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+            raise LibraryError("invalid_model") from exc
 
 
 def export_checkpoint(source, destination):
@@ -83,6 +128,8 @@ class Library(ModelLibrary):
             if kind == "model":
                 name = item.get("name")
                 suffix = Path(name).suffix.lower() if isinstance(name, str) else ""
+                if self.runtime.policy.torch_only:
+                    require(suffix == ".pth", "hybrid_incompatible")
                 if suffix == ".zip":
                     require(type(item.get("size")) is int and item["size"] >= 22, "invalid_file")
                 require(CAN_IMPORT and ((suffix == ".zip" and family == "BeatriceV2") or suffix == ".onnx" or
@@ -101,12 +148,20 @@ class Library(ModelLibrary):
             return super().prepare_slot(files, model)
         from const import EnumInferenceTypes
         from dataclasses import asdict
+        if not model.isONNX:
+            return asdict(model)
         kind = EnumInferenceTypes.pyTorchRVCv2 if model.f0 else EnumInferenceTypes.pyTorchRVCv2Nono
         return {**asdict(model), "hybridFile": model.modelFile, "modelFile": source.name,
                 "isONNX": False, "modelType": kind.value,
                 "precision": "auto", "version": "v2"}
 
     def inspect(self, files, family, model=None):
+        if ("model" in files and files["model"].suffix.lower() == ".pth"
+                and os.environ.get("VC_HYBRID_VARIANT", "").startswith("torch-")):
+            return ModelLibrary.inspect(files, family, _inspect_pth(files["model"]))
+        if ("model" in files and files["model"].suffix.lower() == ".pth"
+                and os.environ.get("VC_HYBRID_EXPORT_PYTHON")):
+            return ModelLibrary.inspect(files, family, inspect_external(files["model"]))
         # Only Hybrid can supply the rolling latent, excitation and phase ports.
         # Keep the same graph validation and the normal icon/index checks.
         if "model" in files and model is None:

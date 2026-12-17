@@ -1,4 +1,4 @@
-"""In-memory CUDA precision profiles for specialized Hybrid ONNX graphs."""
+"""In-memory precision profiles for specialized Hybrid ONNX graphs."""
 
 from graphlib import TopologicalSorter
 
@@ -43,6 +43,160 @@ def _oscillator(graph):
     return sine, chain, needed
 
 
+def _block_scan(graph, node, prefix):
+    """Parallel prefix sum on the 48 kHz decoder's [1, frames * 480, 1] phase."""
+    nodes = []
+
+    def constant(name, value):
+        graph.initializer.append(numpy_helper.from_array(np.asarray(value, np.int64), prefix + name))
+        return prefix + name
+
+    def op(kind, name, *inputs, **attrs):
+        output = prefix + name
+        nodes.append(helper.make_node(kind, inputs, [output], name=output, **attrs))
+        return output
+
+    # 160 divides every 480-sample hop. Keep both the local sums and the
+    # carries in FP64 so that rounding only occurs after the final addition.
+    rows = op("Reshape", "rows", node.input[0], constant("grid", [-1, 160]))
+    local = op("CumSum", "local", rows, node.input[1])
+    totals = op("Gather", "totals", local, constant("last", [-1]), axis=1)
+    carry = op("CumSum", "carry", totals, constant("axis", 0), exclusive=1)
+    joined = op("Add", "joined", local, carry)
+    nodes.append(helper.make_node("Reshape", [joined, constant("dims", [1, -1, 1])],
+                                  [node.output[0]], name=prefix + "restore"))
+    return nodes
+
+
+def _sample_scan(graph, node, scope):
+    # Only the sample-rate integral of the known streaming export is tiled.
+    if (node.name != scope + "/dec/m_source/l_sin_gen/CumSum_1" or node.domain or node.attribute
+            or node.input[0] != scope + "/dec/m_source/l_sin_gen/Add_8_output_0"):
+        return False
+    dims = next(x.type.tensor_type.shape.dim for x in graph.input if x.name == "excitation")
+    if (len(dims) != 3 or dims[0].dim_value != 1 or dims[2].dim_value != 1
+            or (dims[1].dim_param != "samples" and
+                (not dims[1].dim_value or dims[1].dim_value % 480))):
+        return False
+    for source in graph.node:
+        if source.op_type == "Constant" and source.output[0] == node.input[1]:
+            return any(a.name == "value" and a.t.data_type in (T.INT32, T.INT64)
+                       and not a.t.dims and numpy_helper.to_array(a.t).item() == 1 for a in source.attribute)
+    return False
+
+
+def waveform_tail(data: bytes, frames: int) -> bytes:
+    """Shorten only the local HiFi-GAN convolutions, after the full oscillator and flow."""
+    import json
+
+    model = onnx.load_from_string(data)
+    graph = model.graph
+    _oscillator(graph)
+    meta = {p.key: p.value for p in model.metadata_props}
+    rate = json.loads(meta.get("metadata", "{}")).get("samplingRate")
+    total = next(p for p in graph.input if p.name == "feats").type.tensor_type.shape.dim[1].dim_value
+    if rate not in (40000, 48000) or not 44 <= frames < total or len(graph.output) != 1:
+        raise ValueError("Unsupported waveform window")
+    hop = rate // 100
+    # Recognize the four-stage RVC v2 generator. Track the left boundary
+    # affected by padding, in samples at each layer's own resolution.
+    latent, source = "/Mul_3_output_0", "/dec/Transpose_output_0"
+    margin = {latent: 0, source: 0}
+    consumers = {latent: set(), source: set()}
+    strides = []
+    for node in graph.node:
+        inputs = [x for x in node.input if x in margin]
+        if not inputs:
+            continue
+        for x in inputs:
+            if x in consumers:
+                consumers[x].add(node.name)
+        if node.op_type == "Shape":
+            continue
+        width = max(margin[x] for x in inputs)
+        if node.op_type in ("Conv", "ConvTranspose"):
+            attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+            stride, = attrs.get("strides", [1])
+            kernel, = attrs["kernel_shape"]
+            dilation, = attrs.get("dilations", [1])
+            left, _ = attrs.get("pads", [0, 0])
+            if (attrs.get("auto_pad", b"NOTSET") != b"NOTSET" or "output_shape" in attrs
+                    or node.domain or stride < 1 or kernel < 1 or dilation < 1 or left < 0):
+                raise ValueError("Unsupported waveform convolution")
+            if node.op_type == "ConvTranspose":
+                strides.append(stride)
+                width = width * stride + dilation * (kernel - 1) - left
+            else:
+                width = (width + left + stride - 1) // stride
+        elif node.op_type not in ("LeakyRelu", "Add", "Div", "Tanh", "Clip", "Gather", "Slice"):
+            raise ValueError("Unknown operation in waveform path")
+        elif node.op_type == "Gather" and any(a.name == "axis" and a.i != 0 for a in node.attribute):
+            raise ValueError("Unsupported waveform indexing")
+        elif node.op_type == "Slice" and not node.input[0].startswith("/dec/ups."):
+            raise ValueError("Unsupported waveform slicing")
+        margin[node.output[0]] = width
+    # 400 ms margin minus maximum fade/search (112 ms), RMS interpolation
+    # (30 ms), and resampling. Leave at least 8 ms of additional clearance.
+    if (strides != [hop // 40, 10, 2, 2] or margin.get("audio", 26 * hop) > 25 * hop
+            or consumers[latent] != {"/dec/conv_pre/Conv"}
+            or consumers[source] != {f"/dec/noise_convs.{i}/Conv" for i in range(4)}):
+        raise ValueError("Unsupported generator layout")
+
+    nodes = []
+    for node in graph.node:
+        for i, key in enumerate(node.input):
+            if key in consumers:
+                node.input[i] = key + "_tail"
+        nodes.append(node)
+        for key in node.output:
+            if key not in consumers:
+                continue
+            count = frames if key == latent else frames * hop
+            args = [key]
+            for suffix, value in (("_start", -count), ("_end", 2147483647), ("_axis", 2)):
+                args.append(key + suffix)
+                nodes.append(helper.make_node("Constant", [], [args[-1]],
+                                              value=numpy_helper.from_array(np.array([value], np.int64))))
+            nodes.append(helper.make_node("Slice", args, [key + "_tail"]))
+    del graph.node[:]
+    graph.node.extend(nodes)
+    del graph.value_info[:]
+    graph.output[0].type.tensor_type.shape.dim[0].dim_value = frames * hop
+    onnx.checker.check_model(model)
+    return model.SerializeToString()
+
+
+def phase64(data: bytes, *, blocked=False) -> bytes:
+    """Accumulate only the two RVC oscillator sums in double precision."""
+    model = onnx.load_from_string(data)
+    graph = model.graph
+    _, chain, _ = _oscillator(graph)
+    sums = {n.output[0] for n in chain if n.op_type == "CumSum"}
+    _promote(graph, sums, blocked)
+    onnx.checker.check_model(model)
+    return model.SerializeToString()
+
+
+def _promote(graph, sums, blocked, scope=""):
+    prefix = "hybrid_phase64_"
+    if (any(key.startswith(prefix) for n in graph.node for key in (*n.input, *n.output, n.name))
+            or any(t.name.startswith(prefix) for t in (*graph.input, *graph.initializer))):
+        raise ValueError("Phase graph already transformed or reserved names in use")
+    nodes = []
+    for i, node in enumerate(graph.node):
+        if node.op_type != "CumSum" or node.output[0] not in sums:
+            nodes.append(node)
+            continue
+        before, after = node.input[0], node.output[0]
+        split = blocked and _sample_scan(graph, node, scope)
+        node.input[0], node.output[0] = f"{prefix}in_{i}", f"{prefix}out_{i}"
+        nodes.append(helper.make_node("Cast", [before], [node.input[0]], name=node.input[0], to=T.DOUBLE))
+        nodes.extend(_block_scan(graph, node, prefix) if split else [node])
+        nodes.append(helper.make_node("Cast", [node.output[0]], [after], name=node.output[0], to=T.FLOAT))
+    del graph.node[:]
+    graph.node.extend(nodes)
+
+
 def supports_decoder(path) -> bool:
     """Probe a loaded slot without retaining its weights or reading sidecars."""
     try:
@@ -74,7 +228,7 @@ def _restore_oscillator(original, graph):
     for node in graph.node:
         if node.op_type == "Sin" and node.output[0] == sine:
             node.CopyFrom(helper.make_node("Cast", [names[sine]], [sine], to=T.FLOAT16))
-            return
+            return {names[n.output[0]] for n in chain if n.op_type == "CumSum"}
     raise ValueError("Missing decoder oscillator after conversion")
 
 
@@ -141,12 +295,12 @@ def _pitch(graph, level):
             value.type.tensor_type.elem_type = T.FLOAT16
 
 
-def convert(data: bytes, name: str, level: str) -> bytes:
+def convert(data: bytes, name: str, level: str, *, double_phase=False) -> bytes:
     """Keep public tensor types and specialize only stages enabled by the profile."""
     if level in ("", "a", None):
         return data
     if level not in ("e", "d", "f", "g") or name not in ("vec", "f0", "rvc"):
-        raise ValueError("Unknown CUDA precision profile or stage")
+        raise ValueError("Unknown Hybrid precision profile or stage")
     if (name == "f0" and level in ("e", "d")) or (name == "rvc" and level == "e"):
         return data
     model = onnx.load_from_string(data)
@@ -156,8 +310,10 @@ def convert(data: bytes, name: str, level: str) -> bytes:
         from onnxruntime.transformers.float16 import convert_float_to_float16
         converted = convert_float_to_float16(model, keep_io_types=True)
         if name == "rvc":
-            _restore_oscillator(model.graph, converted.graph)
+            sums = _restore_oscillator(model.graph, converted.graph)
         _sort(converted.graph, prune=name == "rvc")
+        if name == "rvc" and double_phase:
+            _promote(converted.graph, sums, True, "vc_fp32_")
         model = converted
     onnx.checker.check_model(model)
     return model.SerializeToString()

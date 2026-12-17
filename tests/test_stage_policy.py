@@ -32,6 +32,13 @@ class StageOptions(unittest.TestCase):
                     "mix-g0a-o-g0e", "mix-g1e-c-n", "mix-c-c-c\n", "mix-o-", "mix-g0a-c-o-c"):
             self.assertFalse(p.permits(self.base, bad), bad)
 
+    def test_mixed_device_mask_keeps_both_stage_providers(self):
+        os.environ.update(VC_HYBRID_POLICY="212", VC_HYBRID_OV_GPU="000")
+        p = policy.Policy("cuda-vec")
+        self.assertEqual(p.describe(self.base, 5)["runtimes"], ["ort", "ov"])
+        self.assertEqual(p.compatible(self.base, "cuda-vec"), "mixed")
+        self.assertFalse(p.permits(self.base, "cpu"))
+
     def test_model_gates_and_mask(self):
         os.environ.update(VC_HYBRID_POLICY="213", VC_HYBRID_WARM_PROFILES="mix-g1e-c-g0d")
         p = policy.Policy("cpu")

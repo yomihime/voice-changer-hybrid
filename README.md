@@ -2,24 +2,36 @@
 
 日本語 · [简体中文](README.zh-CN.md) · [English](README.en.md)
 
-[Voice Changer](https://github.com/yomihime/voice-changer) のリアルタイム音声変換エンジンです。**1.15.0** では RVC v2 と Beatrice V2 rc.0 を扱えます。
+[Voice Changer](https://github.com/yomihime/voice-changer) で、あなたの声を好きな音色に変えるエンジンです。お手元のモデルは PTH、ONNX、それとも ZIP？ ファイルの名前の最後を、ちょこっと見てみてね。
 
-## 使い方
+**1.16.0 は開発版です。** ランタイムの選択には対応する Client と Server が必要です。配布中の Alpha 1 をお使いなら、[こちらの準備手順](https://github.com/yomihime/voice-changer/blob/master/docs/windows-setup.md#pth)をご覧ください。
 
-1. [デスクトップ版](https://github.com/yomihime/voice-changer/releases) を展開し、`Start.bat` を開きます。
-2. Server の「構成」で Hybrid と使用する実行環境を導入し、サービスを起動します。
-3. Client で使用許可のあるモデルと音声機器を選び、変声を開始します。
+## 最初に選ぶもの
 
-Beatrice は OpenVINO CPU を優先します。対応環境では内蔵 GPU、ONNX Runtime CPU、CUDA も選べます。モデルと学習済み重みは別途用意してください。
+| 使いたい声 | Server で用意するもの |
+| --- | --- |
+| 標準の RVC v2 PTH | 対応する NVIDIA GPU なら **PyTorch CUDA** だけで直接読めます。 |
+| 対応する RVC v2 ONNX | **ONNX Runtime** または **OpenVINO**。CPU だけで始めるなら ONNX Runtime CPU が最小構成です。 |
+| Beatrice V2 rc.0 ZIP | **OpenVINO CPU** がおすすめ。ZIP は開かず、そのまま専用モードで使えます。 |
+
+1. [デスクトップ版](https://github.com/yomihime/voice-changer/releases)の `Start.bat` で両方の画面を開きます。
+2. Server の「構成」で Hybrid と必要なものを選び、ダウンロードを開始します。RVC には ContentVec 500 と RMVPE の重みも用意します。
+3. サービスを起動して、Client から使用許可のある声を登録します。RVC は「自動」と「高品質」から試してみてね。
+
+音が途切れたら「バランス」、もう少し軽くしたいときは「高速」へ。対応する RVC の設定なら最大 5 セッションでモデルを共有できます。音の高さやバッファーは一人ずつ別々です。
+
+[声とランタイムの選び方](https://github.com/yomihime/voice-changer/blob/master/docs/hybrid.md) · [みんなで使う](https://github.com/yomihime/voice-changer/blob/master/docs/server-gui.md#shared-lan)
+
+Intel NPU は専用モード限定の試験機能で、実機では未確認です。
 
 ### ROCm（試験対応）
 
-RVC の専用セッションで、[MIGraphX](https://onnxruntime.ai/docs/execution-providers/MIGraphX-ExecutionProvider.html) を利用できる環境が対象です。Server で ROCm を許可すると、検出した先頭の対応 GPU を Client の詳細設定から段ごとに選べます。Windows 配布版に専用ドライバーやプラグインは含まれません。AMD 実機での動作は未確認です。[動作確認](BUILD.md#rocm)
+Windows では Hybrid 専用の環境に [AMD 版 PyTorch](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installryz/windows/install-pytorch.html) を手動で導入します。Server で ROCm を許可して再起動し、Client で選びます。標準の特徴抽出と音高推定、元の RVC v2 PTH による復号が対象です。ONNX のみの音声モデルを ROCm で復号するには MIGraphX が必要です。専用セッション限定で、AMD 実機では未検証です。[動作確認](BUILD.md#rocm)
 
 ## 構成
 
 - `hybrid_worker.py` と `transport.py` が Host との通信とセッションを管理します。
-- `engine.py` と `stream.py` が RVC の推論と音声のつなぎ合わせを担当します。
+- `engine.py` と `stream.py` が RVC の音声処理、`runtime.py` が実行環境の選択、`torch_backend.py` が PyTorch での推論を担当します。
 - `beatrice.py` と `beatrice_ov.py` が Beatrice ONNX を処理します。
 
 [ビルドとテスト](BUILD.md) · [Client](https://github.com/yomihime/voice-changer-client) · [ライセンス](LICENSE)
