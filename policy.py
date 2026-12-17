@@ -37,7 +37,13 @@ ROUTES = {
 STAGES = ("vec", "f0", "rvc")
 # Stable wire format, no arbitrary provider names or driver options.
 _CARD = r"(?:[0-9]|1[0-5])"
-_MIX = re.compile("mix-" + "-".join(f"(c|o|n|r|g{_CARD}[{levels}]|v{_CARD}[ah])" for levels in ("ae", "afg", "ad")))
+_MIX = re.compile("mix-" + "-".join(f"(c|o|n|r|g{_CARD}[{levels}]|v{_CARD}[ah])" for levels in ("ae", "afg", "ad"))
+                  + r"(?:-q([aedfg]))?")
+
+
+def quality_tier(profile):
+    match = _MIX.fullmatch(profile)
+    return match[4] if match else None
 
 
 def ov_half(profile):
@@ -77,6 +83,10 @@ RUNTIMES = {
     "ov-only": ("openvino",),
     "ort-only": ("onnxruntime",),
     "cuda-only": ("onnxruntime",),
+    "torch-cuda": ("torch",),
+    "torch-ort": ("torch", "onnxruntime"),
+    "torch-ov": ("torch", "openvino"),
+    "torch-all": ("torch", "onnxruntime", "openvino"),
 }
 
 
@@ -84,8 +94,13 @@ def installed_runtimes():
     variant = os.environ.get("VC_HYBRID_VARIANT", "cuda")
     if variant not in RUNTIMES:
         raise ValueError("Unknown Hybrid runtime variant")
-    return tuple(name for name in RUNTIMES[variant]
-                 if sys.modules.get(name) is not None or (name not in sys.modules and find_spec(name)))
+    names = {"torch": "torch", "ort": "onnxruntime", "ov": "openvino"}
+    allowed = os.environ.get("VC_HYBRID_RUNTIMES", "torch,ort,ov").split(",")
+    if not set(allowed) <= names.keys() or len(allowed) != len(set(allowed)):
+        raise ValueError("Invalid Hybrid runtime permissions")
+    return tuple(names[key] for key in allowed if names[key] in RUNTIMES[variant]
+                 and (sys.modules.get(names[key]) is not None or
+                      (names[key] not in sys.modules and find_spec(names[key]))))
 
 
 def cuda_available():
@@ -124,6 +139,14 @@ def cuda_devices():
         return []
 
 
+def torch_devices():
+    import torch
+    if torch.version.hip or not torch.version.cuda or not torch.cuda.is_available():
+        return []
+    return [dict(id=i, name=torch.cuda.get_device_name(i))
+            for i in range(min(torch.cuda.device_count(), 16))]
+
+
 def npu_available():
     try:
         import openvino as ov
@@ -135,11 +158,16 @@ def npu_available():
 class Policy:
     def __init__(self, initial):
         self.enabled = "VC_HYBRID_POLICY" in os.environ
-        self.mask = os.environ.get("VC_HYBRID_POLICY", "333" if initial.startswith("cuda") else "111")
+        default_mask = "333" if initial.startswith("cuda") else "111"
+        if not self.enabled and "VC_HYBRID_RUNTIMES" in os.environ and initial in ROUTES:
+            # A fixed managed profile grants exactly its three devices.
+            default_mask = "".join("2" if d == "CUDA" else "1" for d in ROUTES[initial])
+        self.mask = os.environ.get("VC_HYBRID_POLICY", default_mask)
         if not re.fullmatch("[123]{3}", self.mask):
             raise ValueError("Invalid Hybrid execution policy")
         self.metrics = os.environ.get("VC_HYBRID_METRICS") == "1"
         variant = os.environ.get("VC_HYBRID_VARIANT", "cuda")
+        self.torch_cuda = False
         modules = installed_runtimes()
         self.beatrice_ort = "onnxruntime" in modules
         self.beatrice_ov = "openvino" in modules
@@ -148,12 +176,32 @@ class Policy:
             devices.add("CPU")
         if "onnxruntime" in modules:
             devices.add("ORT")
-        self.cuda = ("ORT" in devices and variant in ("cuda", "cuda-only") and
-                     (self.mask != "111" and cuda_available() if self.enabled else initial.startswith("cuda")))
+        graph = os.environ.get("VC_HYBRID_ACCEL") == "graph"
+        self.ort_cuda = ("ORT" in devices and variant in ("cuda", "cuda-only", "torch-ort", "torch-all")
+                         and (self.mask != "111" and cuda_available() if self.enabled else initial.startswith("cuda")))
+        self.cards = []
+        if "torch" in modules and "1" not in self.mask and graph:
+            try:
+                self.cards = torch_devices()
+            except (ImportError, AttributeError, OSError, RuntimeError):
+                pass
+            self.torch_cuda = bool(self.cards)
+        if not devices and not self.torch_cuda:
+            if os.environ.get("VC_CHECK_RVC_IMPORTS") == "1" and "torch" in modules:
+                # Package probing imports extensions with no user data or GPU session.
+                self.torch_cuda = True
+            elif "VC_HYBRID_VARIANT" in os.environ:
+                raise ValueError("No permitted Hybrid runtime or compatible CUDA Graph device")
+        self.cuda = self.ort_cuda or self.torch_cuda
+        if not self.cards and self.enabled and self.ort_cuda:
+            self.cards = cuda_devices()
+        self.torch_only = self.torch_cuda and not devices
+        self.runtimes = tuple(key for key, available in (
+            ("torch", self.torch_cuda), ("ort", self.ort_cuda or (self.beatrice_ort and self.mask != "222")),
+            ("ov", self.beatrice_ov and (self.mask != "222" or "1" in os.environ.get("VC_HYBRID_OV_GPU", ""))))
+            if available)
         if self.cuda:
             devices.add("CUDA")
-        graph = os.environ.get("VC_HYBRID_ACCEL") == "graph"
-        self.cards = cuda_devices() if self.enabled and self.cuda else []
         ov_mask = os.environ.get("VC_HYBRID_OV_GPU", "000")
         if not re.fullmatch("[01]{3}", ov_mask):
             raise ValueError("Invalid OpenVINO GPU policy")
@@ -182,6 +230,9 @@ class Policy:
         self.profiles = tuple(key for key, route in ROUTES.items() if (graph or key not in PRECISION) and all(
             device in devices and bit != ("1" if device == "CUDA" else "2")
             for bit, device in zip(self.mask, route)))
+        if not self.ort_cuda and self.torch_cuda:
+            self.profiles = tuple(p for p in self.profiles if "CUDA" not in ROUTES[p] or
+                                  ROUTES[p] == ROUTES["cuda-all"])
         if self.enabled and not self.profiles and all(self._options.values()):
             # An ORT-only install can still satisfy a CPU/CUDA mask without OpenVINO.
             self.profiles = ("mix-" + "-".join(opts[0] for opts in self._options.values()),)
@@ -195,8 +246,13 @@ class Policy:
         if self.enabled:
             names = os.environ.get("VC_HYBRID_WARM_PROFILES", "")
             self.warm = tuple(names.split(",")) if names else ()
-            if len(self.warm) > 3 or len(set(self.warm)) != len(self.warm) or not all(name in self.profiles or self._allows_mix(name, True) for name in self.warm):
+            if len(self.warm) > 3 or len(set(self.warm)) != len(self.warm):
                 raise ValueError("Unsupported Hybrid startup profiles")
+            for item in self.warm:
+                pin, _, name = item.rpartition(":")
+                if ((":" in item and pin not in self.runtimes) or
+                        not (name in self.profiles or self._allows_mix(name, True))):
+                    raise ValueError("Unsupported Hybrid startup profiles")
 
     def available(self, base):
         if base.engine is not None and base.precision_supported:
@@ -208,10 +264,57 @@ class Policy:
         return bool(self.enabled and match and all(t in self._options[stage] for stage, t in
                     zip(STAGES, match.groups())) and (precision or not uses_precision(profile)))
 
+    def _unavailable_rocm(self, base):
+        if "r" not in self._options["rvc"] or not rocm.use_hip() or base.engine is None:
+            return ()
+        blocked = []
+        if getattr(base.engine, "embedder_key", None):
+            blocked.append("vec")
+        if base.slot in base.slots and base.slots[base.slot].checkpoint is None and rocm.detect()[0] is None:
+            blocked.append("rvc")
+        return blocked
+
+    def compatible(self, slot, profile, preference="auto", *, embedder=None):
+        """Resolve a complete route. A pin never permits a move to another device."""
+        mix = parse_mix(profile)
+        route = mix[0] if mix else ROUTES.get(profile)
+        if route is None or "ROCm" in route:
+            if preference != "auto":
+                raise ValueError("Runtime override unavailable")
+            return "mixed"
+        if (self.torch_cuda and preference in ("auto", "torch") and slot.checkpoint and not embedder
+                and route == ROUTES["cuda-all"] and (not mix or len(set(mix[2].values())) == 1)):
+            return "torch"
+        ort = any(d in ("ORT", "CUDA") for d in route)
+        ov = any(d not in ("ORT", "CUDA") for d in route)
+        selected = "mixed" if ort and ov else "ort" if ort else "ov"
+        if (not self.enabled and preference == "auto" and "VC_HYBRID_VARIANT" not in os.environ
+                and "VC_HYBRID_RUNTIMES" not in os.environ):
+            return selected  # Standalone legacy profiles validate via the engine.
+        if (preference not in ("auto", selected) or ("CUDA" in route and not self.ort_cuda)
+                or (ort and not self.beatrice_ort) or (ov and not self.beatrice_ov)):
+            raise ValueError("Runtime unavailable for this device or model")
+        return selected
+
+    def permits_slot(self, profile):
+        # Check device/stage authorization now. Decoder precision is checked
+        # against the requested voice during preparation, never the old one.
+        if profile == "recommended":
+            return "cuda-all-e" in self.profiles
+        return profile in self.profiles or self._allows_mix(profile, True)
+
     def permits(self, base, profile, *, shared=False):
+        if self.torch_cuda and not self.ort_cuda:
+            mix = parse_mix(profile)
+            if mix and "CUDA" in mix[0] and (mix[0] != ROUTES["cuda-all"] or len(set(mix[2].values())) != 1):
+                return False
         # Experimental accelerators have no shareable graph here.
         if shared and (route := parse_mix(profile)) and {"NPU", "ROCm"}.intersection(route[0]):
             return False
+        if (route := parse_mix(profile)) and "ROCm" in route[0]:
+            blocked = self._unavailable_rocm(base)
+            if any(stage in blocked and device == "ROCm" for stage, device in zip(STAGES, route[0])):
+                return False
         return profile in self.available(base) or self._allows_mix(
             profile, base.engine is not None and base.precision_supported)
 
@@ -225,12 +328,18 @@ class Policy:
             precise = base.engine is not None and base.precision_supported
             options = {k: [t for t in values if precise or not t.startswith("g") or t.endswith("a")]
                        for k, values in self._options.items()}
-            extra.update(stageOptions=options, cudaDevices=self.cards)
+            for stage in self._unavailable_rocm(base):
+                options[stage].remove("r")
+            extra.update(stageOptions=options, cudaDevices=self.cards, qualityTiers=list("aedfg"),
+                         runtimes=list(self.runtimes), cudaRuntimes=[key for key, ok in
+                         (("torch", self.torch_cuda), ("ort", self.ort_cuda)) if ok],
+                         sharedRuntimes=list(self.runtimes) if capacity else [])
             if self.ov_cards:
                 extra.update(openvinoDevices=self.ov_cards)
         return dict(version=1, policy=self.mask, cuda=self.cuda, profiles=profiles, **extra,
                     sharedProfiles=shared, defaultProfile=base.profile,
-                    warmProfiles=([base.profile, *list(base.routes)] if base.engine else []))
+                    warmProfiles=(list(dict.fromkeys([base.profile, *(key.split(":")[-1] for key in base.routes)]))
+                                  if base.engine else []))
 
 
 def beatrice_profiles(policy):
@@ -241,7 +350,7 @@ def beatrice_profiles(policy):
             result.append("cpu")
         if policy.beatrice_ort:
             result.append("ort")
-    if policy.beatrice_ort and "1" not in policy.mask and policy.cuda:
+    if policy.beatrice_ort and "1" not in policy.mask and getattr(policy, "ort_cuda", policy.cuda):
         for card in policy.cards or [{"id": 0}]:
             i = card["id"]
             result.append(f"mix-g{i}a-g{i}a-g{i}a" if i else "cuda-all")

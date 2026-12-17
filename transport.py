@@ -79,12 +79,20 @@ class Stream:
             self.writer, self.lease, self.epoch = writer, lease, None
             if setting is not None:
                 try:
-                    if setting[0] == "hybridProfile":
+                    if setting[0] in ("hybridProfile", "hybridRuntime"):
+                        pref, profile = self.runtime.selection(*setting)
                         if (self.pool or not (self.runtime.policy.enabled or self.runtime.beatrice)
-                                or not self.runtime.allows_profile(setting[1])):
+                                or not self.runtime.allows_profile(profile)):
                             return error("shared_profile")
-                        if setting[1] != self.runtime.profile:
-                            reason = self.pool_status(switching=True, profile=setting[1])["reason"]
+                        if profile != self.runtime.profile or pref != self.runtime.preference:
+                            reason = self.pool_status(switching=True, profile=profile)["reason"]
+                            if reason:
+                                return error(reason)
+                    if not self.pool and setting[0] == "modelSlotIndex" and ":" in setting[1]:
+                        pref, profile, number = self.runtime.slot_request(setting[1])
+                        profile = "cuda-all" if profile == "recommended" else profile or self.runtime.rvc_profile
+                        if (number, profile, pref) != (self.runtime.slot, self.runtime.profile, self.runtime.preference):
+                            reason = self.pool_status(switching=True, profile=profile)["reason"]
                             if reason:
                                 return error(reason)
                     if self.pool and setting[0] == "modelSlotIndex" and int(setting[1]) != self.runtime.slot:
@@ -238,7 +246,20 @@ class Transport(Stream):
         self.executors = {}
         self.scheduler = Scheduler()
         self.last_writer = {str(i): 0 for i in range(runtime.max_lanes)}
+        self.resident = set()
         self.prepare()
+
+    def route_id(self, voice, profile, preference):
+        base = self.runtime
+        # Profiles identify devices and precision. Only full CUDA has two
+        # implementations with the same profile. Keep them independently warm.
+        if not base.policy.enabled:
+            return profile
+        actual = base.policy.compatible(voice, profile, preference, embedder=base._key_for(voice))
+        if base.policy.torch_cuda and base.policy.ort_cuda and actual in ("ort", "torch") and gpu_ids(profile):
+            if profile != base.profile or actual != base.effective:
+                return f"{actual}:{profile}"
+        return profile
 
     def prepare(self):
         """Load only operator-selected resources while no other writer is live."""
@@ -247,13 +268,17 @@ class Transport(Stream):
             return
         base.prepare_needed = False
         self.prepare_slots(base)
-        for name in base.policy.warm:
-            if name == base.profile or name in base.routes:
-                continue
-            if self.pool_status(profile=name)["reason"]:
-                break
+        self.resident.clear()
+        for item in base.policy.warm:
+            pref, _, name = item.rpartition(":")
             try:
-                self.prepare_slots(base.create_route(name))
+                route_id = self.route_id(base.slots[base.slot], name, pref or "auto")
+                if route_id == base.profile or route_id in base.routes:
+                    continue
+                if self.pool_status(profile=name)["reason"]:
+                    break
+                self.prepare_slots(base.create_route(name, preference=pref or "auto", route_id=route_id))
+                self.resident.add(route_id)
             except Exception as exc:
                 print(f"Hybrid profile {name} unavailable ({type(exc).__name__})", file=sys.stderr)
 
@@ -274,7 +299,7 @@ class Transport(Stream):
             if self.pool_status(profile=base.profile)["reason"]:
                 break
             try:
-                candidate = base.fork(slot)
+                candidate = base.fork(slot, preference=base.effective if base.effective in ("ort", "torch") else None)
             except Exception as exc:
                 print(f"Hybrid warm slot {slot} unavailable ({type(exc).__name__})", file=sys.stderr)
                 continue
@@ -288,7 +313,10 @@ class Transport(Stream):
         base = caller.runtime.parent if caller else base or self.runtime
         if (base.policy.enabled or base.parallel in ("threads", "serial")) and slot != base.slot:
             if slot in base.slots and any(s is not caller for s in self.lanes.copy().values()):
-                return base.engine.runtime.cached_decoder(base.slots[slot].model)
+                voice = base.slots[slot]
+                if base.effective == "torch" and not voice.checkpoint:
+                    return None
+                return base.engine.runtime.cached_decoder(voice.checkpoint if base.effective == "torch" else voice.model)
         return True
 
     def monitored_cards(self, profile=None):
@@ -342,16 +370,16 @@ class Transport(Stream):
             stream.epoch = None
             stream.runtime.close()
         del self.lanes[lane]
-        self.release_route(stream.runtime.profile)
+        self.release_route(stream.runtime.route_id)
 
     def release_route(self, profile):
         base = self.runtime
-        if (profile in base.routes and profile not in base.policy.warm
-                and not any(s.runtime.profile == profile for s in self.lanes.values())):
+        if (profile in base.routes and profile not in self.resident
+                and not any(s.runtime.route_id == profile for s in self.lanes.values())):
             base.routes.pop(profile).close()
             base.publish()
 
-    def session(self, identity, opening, slot=None, profile=None):
+    def session(self, identity, opening, slot=None, profile=None, preference=None):
         lane, writer, lease = identity
         with self.lock:
             if not opening:
@@ -373,7 +401,18 @@ class Transport(Stream):
                 slot = self.runtime.slot
             if self.runtime.beatrice or (slot in self.runtime.slots and self.runtime.slots[slot].beatrice):
                 return error("shared_profile")
-            if stream is not None and slot != stream.runtime.slot:
+            if preference is not None and (not self.runtime.policy.enabled or
+                                           preference not in ("auto", *self.runtime.policy.runtimes)):
+                return error("shared_profile")
+            pref = preference or "auto"
+            route_id = profile
+            if slot in self.runtime.slots and self.runtime.policy.enabled:
+                voice = self.runtime.slots[slot]
+                try:
+                    route_id = self.route_id(voice, profile, pref)
+                except ValueError:
+                    return error("shared_profile")
+            if stream is not None and (stream.runtime.preference != pref or slot != stream.runtime.slot):
                 return error("session_busy")
             if stream is None:
                 if writer <= max(self.writer, self.last_writer[lane]):
@@ -398,12 +437,13 @@ class Transport(Stream):
                         reason = self.pool_status(profile=profile)["reason"]
                         if reason:
                             return error(reason)
-                        base = self.runtime if profile == self.runtime.profile else self.runtime.routes.get(profile)
+                        base = self.runtime if route_id == self.runtime.profile else self.runtime.routes.get(route_id)
                         if base is None:
                             if self.lanes:
                                 return error("shared_cold")
                             try:
-                                base = self.runtime.create_route(profile)
+                                base = self.runtime.create_route(profile, preference=pref, route_id=route_id,
+                                                                 slot=slot if ":" in route_id else None)
                             except Exception:
                                 return error("shared_profile")
                             self.prepare_slots(base)
@@ -413,10 +453,13 @@ class Transport(Stream):
                         if mode == "streams" and int(lane) and any(
                                 peer.epoch or peer.runtime.count for peer in self.lanes.values()):
                             return error("shared_cold")
-                        child = base.fork(slot, lane=int(lane))
+                        child = base.fork(slot, lane=int(lane), preference=pref)
+                        child.route_id = route_id
+                        child.preference = pref
+                        child.publish()
                         stream = Stream(child, writer, lease, executor, self)
                 except Exception:
-                    self.release_route(profile)
+                    self.release_route(route_id)
                     return error("shared_model_unavailable")
                 self.lanes[lane] = stream
             return JSONResponse({"info": stream.runtime.info, "status": stream.runtime.status})
@@ -450,6 +493,9 @@ class Transport(Stream):
         try:
             path = scope["path"]
             slot = None
+            preference = headers.get("x-vcc-runtime")
+            if preference is not None and (path != "/_vcc/session/open" or len(headers.getlist("x-vcc-runtime")) != 1):
+                return await Response(status_code=403)(scope, receive, send)
             profile = headers.get("x-vcc-profile")
             if profile is not None and (path != "/_vcc/session/open" or len(headers.getlist("x-vcc-profile")) != 1):
                 return await Response(status_code=403)(scope, receive, send)
@@ -461,7 +507,7 @@ class Transport(Stream):
             if path in ("/_vcc/session/open", "/_vcc/session/close"):
                 if scope["method"] != "POST" or headers.get("x-vcc-control") != "sessions" or not identity:
                     return await Response(status_code=403)(scope, receive, send)
-                response = await asyncio.to_thread(self.session, identity, path.endswith("/open"), slot, profile)
+                response = await asyncio.to_thread(self.session, identity, path.endswith("/open"), slot, profile, preference)
             elif scope["method"] == "GET" and re.fullmatch(r"/_vcc/cover/(0|[1-9][0-9]?|[1-4][0-9]{2})", path):
                 if lane or headers.get("x-vcc-control") != "cover":
                     return await Response(status_code=403)(scope, receive, send)

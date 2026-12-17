@@ -1,0 +1,147 @@
+"""PyTorch execution of the two bundled RVC front ends. No checkpoint downloads."""
+import hashlib
+
+import onnx
+from onnx import numpy_helper
+import torch
+from torch.nn import functional as F
+
+# These adapters depend on the exact exported topology, constants and tensor names.
+DIGESTS = {
+    "vec": "4b31ed3d95a568fab7952de923ff7f7d3d17128ea6fce69f665509d24c3156db",
+    "f0": "84f0586308e36157f75b77c8591bf636d6719c0c4ba95f8faf3df479e7566219",
+}
+
+
+def load(name, path, device, level):
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != DIGESTS[name]:
+        raise ValueError(f"PyTorch {name} requires the standard Hybrid front end")
+    graph = onnx.load_model_from_string(data).graph
+    del data
+    # Store only the representation consumed by the GPU. In particular the
+    # transformer matmuls already cast these FP32 constants on every replay.
+    half = set()
+    if name == "vec" and level == "e":
+        half = {v.name for v in graph.initializer if v.name.startswith("/hubert/encoder/layers.")
+                and v.name.endswith("/Transpose_output_0")}
+    if name == "f0" and level in ("f", "g"):
+        half = {key for n in graph.node if n.op_type in ("Conv", "ConvTranspose")
+                and _half_block(n.name, level) for key in n.input[1:]}
+    weights = {}
+    for v in graph.initializer:
+        if v.data_type == onnx.TensorProto.FLOAT:
+            cpu = torch.from_numpy(numpy_helper.to_array(v).copy())
+            weights[v.name] = (cpu.half() if v.name in half else cpu).to(device)
+    if name == "vec":
+        return _content(weights, level)
+    return _pitch(graph.node, weights)
+
+
+def _content(w, level):
+    def norm(x, name):
+        return F.layer_norm(x.float(), (x.size(-1),), w[name + ".weight"], w[name + ".bias"])
+
+    def linear(x, name):
+        path = "/" + name.replace(".", "/").replace("layers/", "layers.")
+        return x @ w[path + "/Transpose_output_0"] + w[name + ".bias"]
+
+    def run(audio):
+        x = audio[:, None]
+        for i in range(7):
+            x = F.conv1d(x, w[f"hubert.feature_extractor.conv_layers.{i}.conv.weight"],
+                         stride=2 if i else 5)
+            if not i:
+                base = "/hubert/feature_extractor/conv_layers.0/layer_norm/Unsqueeze"
+                x = F.group_norm(x, 512, w[base + "_output_0"].flatten(),
+                                 w[base + "_1_output_0"].flatten())
+            x = F.gelu(x)
+        x = norm(x.transpose(1, 2), "hubert.feature_projection.layer_norm")
+        x = linear(x, "hubert.feature_projection.projection")
+        pos = F.conv1d(x.transpose(1, 2), w["/hubert/encoder/pos_conv_embed/Mul_output_0"],
+                       w["hubert.encoder.pos_conv_embed.conv.bias"], padding=64, groups=16)
+        x = norm(x + F.gelu(pos[:, :, :-1].transpose(1, 2)), "hubert.encoder.layer_norm")
+        with torch.autocast("cuda", enabled=level == "e"):
+            for i in range(12):
+                layer = f"hubert.encoder.layers.{i}."
+                qkv = [linear(x, layer + "attention." + k + "_proj").view(1, -1, 12, 64).transpose(1, 2)
+                       for k in ("q", "k", "v")]
+                y = F.scaled_dot_product_attention(*qkv).transpose(1, 2).reshape_as(x)
+                x = norm(x + linear(y, layer + "attention.out_proj"), layer + "layer_norm")
+                y = F.gelu(linear(x, layer + "feed_forward.intermediate_dense"))
+                x = norm(x + linear(y, layer + "feed_forward.output_dense"), layer + "final_layer_norm")
+        return x
+    return run
+
+
+def _gru(weights, recurrence, bias):
+    # ONNX uses Z,R,H. PyTorch uses R,Z,H and separate input/recurrent biases.
+    gru = torch.nn.GRU(weights.size(2), recurrence.size(2), batch_first=True, bidirectional=True,
+                       device=weights.device)
+    with torch.no_grad():
+        for i, suffix in enumerate(("", "_reverse")):
+            tensors = (weights[i], recurrence[i], *bias[i].chunk(2))
+            for key, value in zip(("weight_ih", "weight_hh", "bias_ih", "bias_hh"), tensors):
+                z, r, h = value.chunk(3)
+                getattr(gru, key + "_l0" + suffix).copy_(torch.cat((r, z, h)))
+    gru.flatten_parameters()
+    return gru.eval()
+
+
+def _half_block(name, level):
+    region = name.split("/unet/")[-1]
+    return (region.startswith("intermediate/") or
+            level == "g" and region.startswith(("encoder/", "decoder/"))
+            and not region.startswith(("encoder/layers.0/", "decoder/layers.4/")))
+
+
+def _operator(node, w):
+    op = node.op_type
+    if op in ("Conv", "ConvTranspose"):
+        weight, *bias = [w[k] for k in node.input[1:]]
+        if op == "ConvTranspose":
+            return lambda x: F.conv_transpose2d(x.to(weight.dtype), weight, *bias, stride=2,
+                                                padding=1, output_padding=1).float()
+        return lambda x: F.conv2d(x.to(weight.dtype), weight, *bias, padding=weight.size(-1)//2).float()
+    if op == "BatchNormalization":
+        scale, bias, mean, var = (w[k] for k in node.input[1:])
+        return lambda x: F.batch_norm(x, mean, var, scale, bias)
+    return {"Relu": F.relu, "AveragePool": lambda x: F.avg_pool2d(x, 2),
+            "Add": torch.add, "Concat": lambda *xs: torch.cat(xs, 1)}[op]
+
+
+def _pitch(nodes, w):
+    window = w[nodes[3].input[2]]
+    mel = w["rmvpe.mel_extractor.mel_basis"]
+    start, end = nodes[26].output[0], nodes[344].output[0]
+    # Keep skip connections until their last consumer, not every activation
+    # until the GRU. This also bounds the captured graph's private pool.
+    blocks = nodes[27:345]
+    last = {key: i for i, n in enumerate(blocks) for key in n.input if key not in w}
+    plan = []
+    for i, n in enumerate(blocks):
+        inputs = tuple(k for k in n.input if k in last)
+        release = tuple(k for k in inputs if last[k] == i)
+        plan.append((_operator(n, w), inputs, n.output[0], release))
+    gru = _gru(*(w[k] for k in nodes[356].input[1:4]))
+    fc, bias = w[nodes[360].input[1]], w["rmvpe.model.fc.1.bias"]
+    bins = torch.arange(360, device=window.device)
+    centers = w["/rmvpe/Constant_23_output_0"]
+
+    def run(waveform, threshold):
+        spectrum = torch.stft(waveform, 1024, 160, window=window, return_complex=True)
+        x = (mel @ spectrum.abs()).clamp_min(1e-5).log()
+        frames = x.size(2)
+        x = F.pad(x, (0, -frames % 32), mode="reflect")
+        values = {start: x.transpose(1, 2).unsqueeze(1)}
+        for fn, inputs, output, release in plan:
+            values[output] = fn(*(values[k] for k in inputs))
+            for k in release:
+                del values[k]
+        x = values[end].permute(0, 2, 1, 3).flatten(2)
+        salience = torch.sigmoid(gru(x)[0] @ fc + bias)[:, :frames]
+        peak, index = salience.max(-1, keepdim=True)
+        local = salience * ((bins - index).abs() <= 4)
+        cents = (centers * local).sum(-1) / local.sum(-1).clamp_min(1e-12)
+        return torch.where(peak.squeeze(-1) >= threshold, 10 * torch.exp2(cents / 1200), 0.)
+    return run

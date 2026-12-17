@@ -1,6 +1,7 @@
 """Synthetic blocks, fake sessions and temporary slot metadata only."""
 import asyncio
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -41,6 +42,30 @@ class Worker(unittest.TestCase):
         runtime = Runtime(self.data, self.data / "pretrain", "cpu", number, Engine, Options)
         self.addCleanup(runtime.close)
         return runtime
+
+    @patch.dict(os.environ, VC_HYBRID_POLICY="333", VC_HYBRID_VARIANT="cuda", VC_HYBRID_ACCEL="graph",
+                VC_HYBRID_PREFER_QUALITY="1", VC_HYBRID_WARM_PROFILES="")
+    @patch("hybrid.policy.installed_runtimes", return_value=("onnxruntime",))
+    @patch("hybrid.policy.cuda_available", return_value=True)
+    @patch("hybrid.policy.cuda_devices", return_value=[{"id": 0, "name": "GPU"}])
+    @patch("hybrid.precision.supports_decoder")
+    def test_auto_quality_respects_model_and_explicit_selection(self, supports, *_):
+        supports.side_effect = lambda path: path.name == "ok.onnx"
+        rt = Runtime(self.data, self.data / "pretrain", "cuda-all", 2, Engine, Options)
+        self.addCleanup(rt.close)
+        self.assertEqual(rt.profile, "cuda-all-e")
+        rt.select(6)
+        self.assertEqual(rt.profile, "cuda-all")
+        rt.select(2)
+        self.assertEqual(rt.profile, "cuda-all-e")
+        rt.update("hybridProfile", "cuda-all")
+        rt.select(6)
+        rt.select(2)
+        self.assertEqual(rt.profile, "cuda-all")
+        with patch.dict(os.environ, VC_HYBRID_PREFER_QUALITY="0"):
+            manual = Runtime(self.data, self.data / "pretrain", "cuda-all", 2, Engine, Options)
+            self.addCleanup(manual.close)
+            self.assertEqual(manual.profile, "cuda-all")
 
     @patch("hybrid.catalog.INDEX_AVAILABLE", True)
     def test_catalog_and_slot_preference(self):

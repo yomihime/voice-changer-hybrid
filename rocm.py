@@ -1,5 +1,7 @@
-"""Opt-in ROCm via ONNX Runtime MIGraphX. Only the default device is exposed."""
+"""Opt-in PyTorch HIP and ONNX Runtime MIGraphX. Only the default device is exposed."""
 from functools import lru_cache
+import os
+from pathlib import Path
 
 PROVIDER = "MIGraphXExecutionProvider"
 
@@ -35,8 +37,21 @@ def detect():
         return None, f"{type(exc).__name__}: {exc}"
 
 
+@lru_cache(maxsize=1)
+def hip_available():
+    try:
+        import torch
+        return bool(torch.version.hip and torch.cuda.is_available() and torch.cuda.device_count())
+    except Exception:
+        return False
+
+
+def use_hip():
+    return os.environ.get("VC_HYBRID_ROCM") == "1" and hip_available()
+
+
 def available():
-    return detect()[0] is not None
+    return use_hip() or detect()[0] is not None
 
 
 def bind(options):
@@ -69,20 +84,91 @@ def _matrix():
     return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9).SerializeToString()
 
 
-def probe(runtime, stage=None, model=None, frames=9600):
+def checked_graph(eager, capture, inputs):
+    """Validate two different inputs, including reuse of the captured buffers."""
+    import numpy as np
+    import torch
+    if not all(callable(getattr(torch.cuda, api, None)) for api in ("CUDAGraph", "graph", "Stream")):
+        return eager, "unavailable"
+    try:
+        replay = capture()
+        for step in (0, 1):
+            feed = {key: np.zeros(shape, np.int64 if key in ("pitch", "p_len", "sid") else np.float32)
+                    for key, shape in inputs.items()}
+            rng = np.random.default_rng(step)
+            for key, value in feed.items():
+                if key == "p_len":
+                    value.fill(inputs["feats"][1])
+                elif key in ("pitch", "pitchf", "threshold"):
+                    value.fill({"pitch": 60, "pitchf": 160 + 10 * step, "threshold": .03}[key])
+                elif key != "sid":
+                    value[:] = rng.normal(0, .05, value.shape)
+            expected = eager(feed)
+            actual = replay(feed)
+            if (actual.shape != expected.shape or not np.isfinite(actual).all()
+                    or not np.allclose(actual, expected, rtol=1e-4, atol=1e-5)):
+                return eager, "output_mismatch"
+        return replay, None
+    except (RuntimeError, AttributeError, NotImplementedError, TypeError) as exc:
+        # A later warmup still has to succeed on HIP. Never fall back to CPU.
+        return eager, type(exc).__name__
+
+
+def load_stage(runtime, name, path, frames, tier, waveform_frames=None):
+    """Prefer HIP for bundled front ends and PTH. Never retry on a CPU device."""
+    level = runtime.PRECISION.get("cuda-all-" + (tier or ""), {}).get(name)
+    if use_hip() and (name != "rvc" or Path(path).suffix.lower() == ".pth"):
+        if __package__:
+            from . import torch_backend
+        else:
+            import torch_backend
+        if os.environ.get("VC_HYBRID_HIP_GRAPH") == "1":
+            return torch_backend.load_stage(runtime, name, path, frames, level, waveform_frames, graph=True)
+        return torch_backend.load_stage(runtime, name, path, frames, level, waveform_frames)
+    kwargs = dict(acceleration="static", waveform_frames=waveform_frames)
+    if level:
+        try:
+            run, info = runtime._ort(name, path, frames, "ROCm", None, transform=level, **kwargs)
+            info["graphPrecision"] = level
+            return run, info
+        except Exception as exc:
+            reason = type(exc).__name__
+    run, info = runtime._ort(name, path, frames, "ROCm", None, **kwargs)
+    info["graphPrecision"] = "a"
+    if level:
+        info["tierFallback"] = reason
+    return run, info
+
+
+def probe(runtime, stage=None, model=None, frames=9600, tier=None):
     """Exercise the same session and assignment checks as a dedicated worker."""
     import numpy as np
     from time import perf_counter
 
     start = perf_counter()
     if stage:
-        run, info = runtime._ort(stage, model, frames, "ROCm", None)
-        nodes = info["assigned_nodes"]
+        if tier:
+            frames, tail = runtime.tier_shape(stage, frames, tier)
+        else:
+            tail = None
+        if tier or use_hip():
+            run, info = runtime.rocm.load_stage(runtime, stage, model, frames, tier, tail)
+        else:
+            run, info = runtime._ort(stage, model, frames, "ROCm", None)
+        nodes = {"PyTorch HIP": 1} if info.get("runtime") == "pytorch" else info["assigned_nodes"]
         feed = {k: np.zeros(shape, np.int64 if k in ("pitch", "p_len", "sid") else np.float32)
                 for k, shape in info["inputs"].items()}
         for key, value in (("threshold", .03), ("pitch", 60), ("pitchf", 160), ("p_len", frames // 480 + 8)):
             if key in feed:
                 feed[key].fill(value)
+    elif use_hip():
+        import torch
+        nodes = {"PyTorch HIP": 1}
+        feed = {"x": np.eye(64, dtype=np.float32), "y": np.arange(4096, dtype=np.float32).reshape(64, 64)}
+
+        def run(inputs):
+            x, y = (torch.as_tensor(inputs[key], device="cuda:0") for key in ("x", "y"))
+            return (x @ y).cpu().numpy()
     else:
         session, nodes = runtime.open_ort_session("probe", _matrix(), "ROCm")
         feed = {"x": np.eye(64, dtype=np.float32), "y": np.arange(4096, dtype=np.float32).reshape(64, 64)}
@@ -97,33 +183,44 @@ def probe(runtime, stage=None, model=None, frames=9600):
         result = run(feed)
         durations.append((perf_counter() - before) * 1000)
         if not result.size or not np.isfinite(result).all() or (not stage and not np.array_equal(result, feed["y"])):
-            raise ValueError("Invalid MIGraphX probe output")
-    return dict(stage=stage or "MatMul", assigned=nodes, load_ms=(ready-start)*1000,
+            raise ValueError("Invalid ROCm probe output")
+    details = {k: info[k] for k in ("graphPrecision", "waveformFrames", "tierFallback", "waveformFallback",
+                                     "acceleration", "graphFallback")
+               if k in info} if stage else {}
+    return dict(stage=stage or "MatMul", assigned=nodes, **details, load_ms=(ready-start)*1000,
                 first_ms=durations[0], median_ms=float(np.median(durations[1:])))
 
 
 def main():
     import argparse
     import json
-    import os
 
-    parser = argparse.ArgumentParser(description="Probe experimental MIGraphX in an isolated process")
+    parser = argparse.ArgumentParser(description="Probe experimental ROCm in an isolated process")
     parser.add_argument("--stage", choices=("vec", "f0", "rvc"))
-    parser.add_argument("--model", help="Prepared Hybrid ONNX graph for this stage")
+    parser.add_argument("--model", help="Hybrid ONNX graph or original RVC v2 PTH for PyTorch")
     parser.add_argument("--frames", type=int, default=9600)
+    parser.add_argument("--tier", choices=list("aedfg"), help="Use --frames as the PCM block length")
+    parser.add_argument("--hip-graph", action="store_true", help="Probe PyTorch HIP capture and checked replay")
     args = parser.parse_args()
+    if args.hip_graph and not args.stage:
+        parser.error("--hip-graph requires a stage")
     if bool(args.stage) != bool(args.model):
         parser.error("supply both --stage and --model")
+    if args.tier and not args.stage:
+        parser.error("--tier requires a stage")
     try:
         if __package__:
             from . import runtime
         else:
             import runtime
         os.environ["VC_HYBRID_ROCM"] = "1"
-        ep, reason = runtime.rocm.detect()
-        if ep is None:
-            raise RuntimeError(reason)
-        print(json.dumps(dict(ok=True, **probe(runtime, args.stage, args.model, args.frames))))
+        if args.hip_graph:
+            if not runtime.rocm.use_hip() or (args.stage == "rvc" and Path(args.model).suffix.lower() != ".pth"):
+                raise RuntimeError("HIP Graph requires PyTorch HIP and a supported stage (PTH for rvc)")
+            os.environ["VC_HYBRID_HIP_GRAPH"] = "1"
+        if not runtime.rocm.available():
+            raise RuntimeError("No PyTorch HIP GPU or MIGraphX device: " + runtime.rocm.detect()[1])
+        print(json.dumps(dict(ok=True, **probe(runtime, args.stage, args.model, args.frames, args.tier))))
         return 0
     except Exception as exc:
         print(json.dumps(dict(ok=False, error=str(exc))))

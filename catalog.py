@@ -69,6 +69,13 @@ class Slot:
     needs_export: bool = False
 
     @property
+    def checkpoint(self):
+        if not self.beatrice and not self.metadata["isONNX"]:
+            # read_slot records the verified source first, before any derived graph.
+            return self.assets[0][0]
+        return None
+
+    @property
     def beatrice(self):
         return self.metadata["voiceChangerType"] == "BeatriceV2"
 
@@ -137,7 +144,10 @@ def read_slot(root, number):
     source = _asset(entry, "model", {".onnx"} if data["isONNX"] else {".pth"})
     needs_export = False
     model = source
-    if data.get("hybridFile") and os.path.lexists(entry.folder / data["hybridFile"]):
+    if os.environ.get("VC_HYBRID_VARIANT") == "torch-cuda":
+        if data["isONNX"]:
+            raise ValueError("PyTorch CUDA requires the original RVC v2 PTH")
+    elif data.get("hybridFile") and os.path.lexists(entry.folder / data["hybridFile"]):
         # snapshot validated the derived filename against the canonical leaf.
         model = entry.folder / data["hybridFile"]
         if not safe_stat(model).st_size:
@@ -145,14 +155,15 @@ def read_slot(root, number):
     elif not data["isONNX"]:
         # Older VCC imports have no derived graph. Key their local cache to
         # the source generation, independently of cover and metadata edits.
-        if data.get("modelType") != ("pyTorchRVCv2" if data["f0"] else "pyTorchRVCv2Nono"):
+        if (data.get("modelType") != ("pyTorchRVCv2" if data["f0"] else "pyTorchRVCv2Nono")
+                and not os.environ.get("VC_HYBRID_VARIANT", "").startswith("torch-")):
             raise ValueError("Missing Hybrid decoder")
         stat = safe_stat(source)
         identity = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
         key = hashlib.sha256(str(identity).encode()).hexdigest()[:20]
         model = source.parent / f"rvc-{key}.hybrid.onnx"
         needs_export = not os.path.lexists(model)
-        if needs_export and not checkpoint_exporter():
+        if needs_export and not checkpoint_exporter() and not os.environ.get("VC_HYBRID_VARIANT", "").startswith("torch-"):
             raise ValueError("Missing Hybrid converter")
     icon = _asset(entry, "icon", SUFFIXES["icon"]) if "icon" in entry.files else None
     index = None

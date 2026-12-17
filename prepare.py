@@ -30,8 +30,17 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--checkpoint", action="store_true")
+    parser.add_argument("--inspect", action="store_true")
     args = parser.parse_args()
-    if args.checkpoint:
+    if args.inspect:
+        # Keep PyTorch in the selected converter environment.
+        from dataclasses import asdict
+        import json
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from library import _inspect_pth
+        with args.destination.open("x", encoding="utf-8") as f:
+            json.dump(asdict(_inspect_pth(args.source)), f)
+    elif args.checkpoint:
         checkpoint(args.source, args.destination)
     else:
         prepare(args.source, args.destination)

@@ -2,6 +2,7 @@
 
 import os
 import re
+import sys
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,12 +14,12 @@ import numpy as np
 
 if __package__:
     from . import cuda_binding, rocm
-    from .stream import GRAPH_FRAMES
-    from .policy import PRECISION, ROUTES, parse_mix, ov_gpu, ov_half
+    from .stream import GRAPH_FRAMES, TIER_HISTORY_MS, DECODER_HISTORY, Window
+    from .policy import PRECISION, ROUTES, parse_mix, ov_gpu, ov_half, quality_tier
 else:
     import cuda_binding, rocm
-    from stream import GRAPH_FRAMES
-    from policy import PRECISION, ROUTES, parse_mix, ov_gpu, ov_half
+    from stream import GRAPH_FRAMES, TIER_HISTORY_MS, DECODER_HISTORY, Window
+    from policy import PRECISION, ROUTES, parse_mix, ov_gpu, ov_half, quality_tier
 
 
 PROFILES = {
@@ -37,6 +38,13 @@ def model_paths(model, pretrain):
         "f0": Path(pretrain) / "rmvpe.onnx",
         "rvc": Path(model),
     }
+
+
+def tier_shape(name, block, tier):
+    """Use the same default context and stage lengths for offline diagnostics."""
+    win = Window(block, history=TIER_HISTORY_MS[tier.upper()] * 48)
+    frames = dict(vec=win.graph_frames, f0=win.pitch_graph_frames, rvc=win.decoder_graph_frames)[name]
+    return frames, win.waveform if name == "rvc" and win.waveform < win.decoded else None
 
 
 def input_shapes(name, frames, ports):
@@ -94,7 +102,7 @@ def read_model(core, name, path, frames):
     """Prepare identical graphs for live sessions and the offline NPU check."""
     import openvino as ov
 
-    model = core.read_model(path)
+    model = core.read_model(model=path, weights=b"") if isinstance(path, bytes) else core.read_model(path)
     shapes = input_shapes(name, frames, {port.any_name for port in model.inputs})
     model.reshape(shapes)
     rewrites = 0
@@ -134,10 +142,28 @@ class _Graph:
         return self.handle, info
 
 
-def _graph_key(name, device, path, frames, transform=None, device_id=0):
+def _phase_mode(name, device, transform):
+    if name != "rvc" or device not in ("ORT", "CUDA") or transform not in (None, "", "a", "d"):
+        return None
+    flag = os.environ.get("VC_HYBRID_PHASE64")
+    if flag == "0":
+        return None
+    return "required" if flag == "1" else "auto"
+
+
+def _strict_fp32(name, device, transform, ultra=False):
+    return (name == "rvc" and device == "CUDA" and transform in (None, "", "a")
+            and os.environ.get("VC_HYBRID_DECODER_TF32", "0" if ultra else "1") == "0")
+
+
+def _graph_key(name, device, path, frames, transform=None, device_id=0, *, ultra=False):
     if device not in ("CPU", "CUDA", "ORT") and not device.startswith("GPU."):
         return None
     stat = path.stat()
+    phase = _phase_mode(name, device, transform)
+    strict = _strict_fp32(name, device, transform, ultra)
+    if phase or strict:
+        transform = (transform, phase, strict)
     return (name, device, path.resolve(), stat.st_ino, stat.st_size, stat.st_mtime_ns, transform,
             device_id if device == "CUDA" else None,
             frames if device == "CPU" or device.startswith("GPU.") or (device == "CUDA" and os.environ.get("VC_HYBRID_ACCEL") in
@@ -151,22 +177,68 @@ def _stateless(model):
     return all(op.get_type_name() not in unsafe for op in model.get_ordered_ops())
 
 
-def _openvino(core, name, path, frames, device, *, half=False):
+def _tail_graph(path, frames, waveform_frames):
+    if __package__:
+        from .precision import waveform_tail
+    else:
+        from precision import waveform_tail
+    source, _ = cuda_binding.specialize(path, "rvc", frames, input_shapes, True)
+    return waveform_tail(source, waveform_frames)
+
+
+def _openvino(core, name, path, frames, device, *, half=False, waveform_frames=None, mixed=None):
+    if mixed:
+        try:
+            return _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed)
+        except Exception as exc:
+            reason = type(exc).__name__
+        # The OpenVINO-only package need not include ORT's FP16 converter.
+        run, info = _openvino(core, name, path, frames, device, half=half, waveform_frames=waveform_frames)
+        info["tierFallback"] = reason
+        return run, info
+    if waveform_frames:
+        try:
+            return _compile_ov(core, name, path, frames, device, half, waveform_frames)
+        except Exception as exc:
+            reason = type(exc).__name__
+        # Unsupported graph or device compiler. Retain the same device and history.
+        run, info = _compile_ov(core, name, path, frames, device, half, None)
+        info["waveformFallback"] = reason
+        return run, info
+    return _compile_ov(core, name, path, frames, device, half, None)
+
+
+def _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed=None):
     import openvino as ov
 
     is_gpu = device.startswith("GPU.")
     if is_gpu and not any(device == f"GPU.{c['id']}" and c["fp16" if half else "fp32"]
                           for c in ov_gpu.cards(core)):
         raise ValueError("OpenVINO GPU or requested precision unavailable")
+
+    def cache_key():
+        k = _graph_key(name, device, path, frames, mixed or ("h" if half else None))
+        return (*k, waveform_frames) if waveform_frames else k
+
     key = None
     if is_gpu and os.name == "nt" and "VC_HYBRID_POLICY" in os.environ:
-        key = _graph_key(name, device, path, frames, "h" if half else None)
-    model, shapes, rewrites = read_model(core, name, path, frames)
+        key = cache_key()
+    source = _tail_graph(path, frames, waveform_frames) if waveform_frames else path
+    if mixed:
+        if __package__:
+            from .precision import convert
+        else:
+            from precision import convert
+        if not isinstance(source, bytes):
+            source, _ = cuda_binding.specialize(path, name, frames, input_shapes, False)
+        source = convert(source, name, mixed)
+    model, shapes, rewrites = read_model(core, name, source, frames)
     if is_gpu and name == "rvc":
         rewrites += ov_gpu.prepare_decoder(model, ov)
     cfg = {"PERFORMANCE_HINT": "LATENCY"}
     if device != "NPU":
-        cfg["INFERENCE_PRECISION_HINT"] = "f16" if half else "f32"
+        # For mixed graphs preserve the FP32 oscillator / pitch output path.
+        cfg["INFERENCE_PRECISION_HINT"] = "f16" if half and not mixed else "f32"
     if device == "CPU":
         cfg.update(INFERENCE_NUM_THREADS=4, NUM_STREAMS=1, ENABLE_CPU_PINNING=False)
     stateless = (device == "CPU" or is_gpu) and _stateless(model)
@@ -191,12 +263,14 @@ def _openvino(core, name, path, frames, device, *, half=False):
         actual = [device]
     if len(actual) != 1 or not (actual[0] == device or (not is_gpu and actual[0].startswith(device + "."))):
         raise RuntimeError(f"Requested {device} for {name}, OpenVINO reports {actual}")
-    if key and key != _graph_key(name, device, path, frames, "h" if half else None):
+    if key and key != cache_key():
         raise ValueError("Model changed during GPU initialization")
     if key and not imported:
         ov_gpu.cache.store(key, compiled)
     return _Request(compiled), dict(device=actual[0], runtime="openvino", version=ov.get_version(),
-                                    inputs=shapes, rewrites=rewrites, options=cfg, stateless=stateless)
+                                    inputs=shapes, rewrites=rewrites, options=cfg, stateless=stateless,
+                                    **({"graphPrecision": mixed} if mixed else {}),
+                                    **({"waveformFrames": waveform_frames} if waveform_frames else {}))
 
 
 def _stateless_onnx(path):
@@ -261,9 +335,34 @@ class _OrtRun:
         self.session = None
 
 
-def _ort(name, path, frames, device, cuda_dll_dir, stream=None, *, acceleration="", transform=None, device_id=0):
+def _ort(name, path, frames, device, cuda_dll_dir, stream=None, *, acceleration="", transform=None,
+         device_id=0, ultra=False, waveform_frames=None):
     fuse = name == "f0" and acceleration == "graph" and os.environ.get("VC_HYBRID_GPU_PITCH", "1") != "0"
-    args = name, path, frames, device, cuda_dll_dir, stream, acceleration, transform, device_id
+    args = name, path, frames, device, cuda_dll_dir, stream, acceleration, transform, device_id, ultra
+    phase = _phase_mode(name, device, transform)
+    if waveform_frames and name == "rvc" and (device != "CUDA" or acceleration == "graph"):
+        try:
+            return _session(*args, fuse=False, precise=bool(phase), waveform_frames=waveform_frames)
+        except Exception as exc:
+            # Unsupported graphs or a failed capture must first retry the full
+            # window with the same precision, including required FP64 phase.
+            reason = type(exc).__name__
+        run, info = _ort(name, path, frames, device, cuda_dll_dir, stream, acceleration=acceleration, transform=transform,
+                         device_id=device_id, ultra=ultra)
+        info["waveformFallback"] = reason
+        return run, info
+    if phase:
+        try:
+            return _session(*args, fuse=False, precise=True)
+        except Exception as exc:
+            if phase == "required":
+                raise
+            # Unrecognized decoders and older providers keep their original
+            # graph, device and precision tier. Never change the provider here.
+            reason = type(exc).__name__
+        run, info = _session(*args, fuse=False)
+        info["phase64Fallback"] = reason
+        return run, info
     if fuse:
         try:
             return _session(*args, fuse=True)
@@ -335,33 +434,56 @@ def open_ort_session(name, source, device, cuda_dll_dir=None, stream=None, accel
     return session, assigned
 
 
-def _session(name, path, frames, device, cuda_dll_dir, stream, acceleration, transform, device_id, *, fuse):
+def _session(name, path, frames, device, cuda_dll_dir, stream, acceleration, transform, device_id, ultra,
+             *, fuse, precise=False, waveform_frames=None):
     import onnxruntime as ort
 
     source = str(path)
     rewritten = False
-    if acceleration:
-        source, rewritten = cuda_binding.specialize(path, name, frames, input_shapes, acceleration == "graph")
+    if acceleration or waveform_frames:
+        source, rewritten = cuda_binding.specialize(path, name, frames, input_shapes,
+                                                    acceleration == "graph" or device == "ROCm")
+        if waveform_frames:
+            if __package__:
+                from .precision import waveform_tail
+            else:
+                from precision import waveform_tail
+            source = waveform_tail(source, waveform_frames)
         if transform:
             if __package__:
                 from .precision import convert
             else:
                 from precision import convert
-            source = convert(source, name, transform)
+            source = convert(source, name, transform, **({"double_phase": True} if precise else {}))
         if acceleration == "graph":
             if fuse and isinstance(source, bytes):
-                source = cuda_binding.condition_pitch(source, frames // 480 + 8)
-    session, assigned = open_ort_session(name, source, device, cuda_dll_dir, stream, acceleration, device_id)
+                # A single shape keeps RMVPE shareable across all decoder tiers.
+                source = cuda_binding.condition_pitch(source, frames // 480 + 8, max(TIER_HISTORY_MS.values()) // 10)
+    if precise and transform != "d":
+        if __package__:
+            from .precision import phase64
+        else:
+            from precision import phase64
+        source = phase64(source if isinstance(source, bytes) else Path(source).read_bytes(),
+                         blocked=device == "CUDA")
+    strict = _strict_fp32(name, device, transform, ultra)
+    session, assigned = open_ort_session(name, source, device, cuda_dll_dir, stream, acceleration, device_id,
+                                         **({"tf32": False} if strict else {}))
     actual = session.get_providers()
+    if strict and session.get_provider_options()["CUDAExecutionProvider"].get("use_tf32") != "0":
+        raise RuntimeError("CUDA decoder did not disable TF32")
     ports = {port.name: port.type for port in session.get_inputs()}
     if name == "f0":
         ports.pop("vc_f0_control", None)
+        ports.pop("vc_f0_history", None)
     shapes = input_shapes(name, frames, ports.keys())
     if OUTPUTS[name] not in {port.name for port in session.get_outputs()}:
         raise ValueError(f"Missing {OUTPUTS[name]} output for {name}")
 
     if acceleration in ("bound", "graph"):
         run = cuda_binding.Bound(session, OUTPUTS[name], acceleration == "graph", name, frames, stream, device_id)
+        if waveform_frames:
+            run.waveform_frames = waveform_frames
         # ORT captures during the first run, after session construction. Probe
         # here while _load can still choose ordinary CUDA for just this stage.
         feed = {k: np.zeros(shape, np.int64 if k in ("pitch", "p_len", "sid") else np.float32)
@@ -378,8 +500,9 @@ def _session(name, path, frames, device, cuda_dll_dir, stream, acceleration, tra
         run = _OrtRun(session, stream, OUTPUTS[name], ports.get("feats") == "tensor(float16)",
                       device_id if device == "CUDA" else None)
     return run, dict(device="CPU" if device == "ORT" else device, runtime="onnxruntime",
-                     acceleration=acceleration or "off", stftConv=rewritten,
-                     version=ort.__version__, inputs=shapes, providers=actual, assigned_nodes=assigned)
+                     acceleration=acceleration or "off", stftConv=rewritten, phase64=precise, disableTF32=strict,
+                     version=ort.__version__, inputs=shapes, providers=actual, assigned_nodes=assigned,
+                     **({"waveformFrames": waveform_frames} if waveform_frames else {}))
 
 
 class Runtime:
@@ -393,6 +516,10 @@ class Runtime:
             raise ValueError("Explicit Hybrid routes cannot use fallback or device overrides")
         self.paths = model_paths(model, pretrain)
         self.profile = profile
+        variant = os.environ.get("VC_HYBRID_VARIANT", "")
+        self.torch_cuda = variant == "torch-cuda" or (
+            variant.startswith("torch-") and self.paths["rvc"].suffix.lower() == ".pth"
+            and not (mix and "ROCm" in mix[0]))
         self.route, self.transforms, self.device_ids = mix or (PROFILES[profile], PRECISION.get(profile, {}), {})
         if self.transforms and (devices or fallback or os.environ.get("VC_HYBRID_ACCEL") != "graph"):
             raise ValueError("Hybrid precision presets require CUDA Graph without fallback or device overrides")
@@ -404,6 +531,26 @@ class Runtime:
             self.devices[name] = device
         if not mix:
             self.device_ids = {k: 0 for k, device in self.devices.items() if device == "CUDA"}
+        # The client encodes the highest preset on card N as mix-gNa-gNa-gNa.
+        # Only this same-card route and cuda-all use strict decoder math.
+        self.ultra = (not devices and not self.transforms and self.route == PROFILES["cuda-all"]
+                      and len(set(self.device_ids.values())) == 1)
+        if self.torch_cuda and (set(self.devices.values()) != {"CUDA"} or fallback or
+                                os.environ.get("VC_HYBRID_ACCEL") != "graph"):
+            raise ValueError("PyTorch CUDA requires a dedicated all-CUDA graph route")
+        self.tier = quality_tier(profile)
+        self.ov_mixed = {k: level for k, level in PRECISION.get("cuda-all-" + (self.tier or ""), {}).items()
+                         if k in self.ov_half and k in ("rvc", "f0")}
+        self.history = DECODER_HISTORY
+        if self.tier:
+            self.history = TIER_HISTORY_MS[self.tier.upper()] * 48
+        elif (not devices and not fallback and self.route == PROFILES["cuda-all"]
+                and len(set(self.device_ids.values())) == 1):
+            # Native clients encode presets on nonzero GPUs as explicit stage routes.
+            tier = next((name[-1].upper() for name, stages in PRECISION.items()
+                         if stages == self.transforms), "A" if self.ultra else None)
+            if tier:
+                self.history = TIER_HISTORY_MS[tier] * 48
         self.cuda_dll_dir = cuda_dll_dir or os.environ.get("HYBRID_CUDA_DLL_DIR")
         self.parallel = os.environ.get("VC_HYBRID_PARALLEL", "") if profile == "cuda-vec" else ""
         if "VC_HYBRID_POLICY" in os.environ and (mix or profile in ROUTES) and profile != "cpu":
@@ -414,6 +561,7 @@ class Runtime:
         self.close()
 
     def close(self):
+        release_cuda = self.torch_cuda and bool(getattr(self, "_sessions", None))
         self._sessions = {}
         self._features = None
         self._pitch = None
@@ -425,8 +573,29 @@ class Runtime:
         self._decoders = WeakValueDictionary()
         self._reason = None
         self.frames = self.decoder_frames = self.pitch_frames = None
+        self._waveform = None
+        if release_cuda:
+            # Replaced graphs leave their private pools in the caching allocator.
+            # Only trim on teardown, after the last replay has finished.
+            import torch
+            torch.cuda.empty_cache()
+
+    @property
+    def waveform_frames(self):
+        return self._stages.get("rvc", {}).get("waveformFrames")
 
     def reuse_from(self, active, standby):
+        if self.torch_cuda:
+            # Reuse compatible captured stages. Each graph guards its own feed
+            # buffers, including when shared across independent timelines.
+            if active.torch_cuda and not active._reason:
+                self._reuse.update({g.key: g for g in active._graphs.values()})
+                # Reuse just the FP32 parameters. The new graph owns fresh
+                # inputs, outputs, precision settings and temporal state.
+                self._reuse["voice"] = getattr(active._sessions.get("rvc"), "voice", None)
+            return
+        if active.torch_cuda:
+            return
         if "VC_HYBRID_POLICY" in os.environ and not active._reason:
             # Recheck graph identity, device and static dimensions in _load.
             self._reuse.update({graph.key: graph for k, graph in active._graphs.items()
@@ -440,8 +609,13 @@ class Runtime:
                 self._reuse[standby.key] = standby
 
     def _key(self, name, path, frames):
-        precision = "h" if name in self.ov_half else self.transforms.get(name)
-        return _graph_key(name, self.devices[name], path, frames, precision, self.device_ids.get(name))
+        precision = self.ov_mixed.get(name, "h") if name in self.ov_half else self.transforms.get(name)
+        key = _graph_key(name, self.devices[name], path, frames, precision, self.device_ids.get(name),
+                         ultra=self.ultra)
+        if self.torch_cuda:
+            return (*key, "pytorch", self.ultra, frames, self._waveform if name == "rvc" else None)
+        # ORT normally accepts dynamic frames. A cropped graph is static.
+        return (*key, frames, self._waveform) if key and name == "rvc" and self._waveform else key
 
     def decoder(self):
         return self._graphs.get("rvc") if not self._reason else None
@@ -462,6 +636,7 @@ class Runtime:
                         self.profile, cuda_dll_dir=self.cuda_dll_dir)
         child.parallel = self.parallel
         child.decoder_frames = self.decoder_frames
+        child._waveform = self._waveform
         child.pitch_frames = self.pitch_frames
         child.paths["vec"] = vec or self.paths["vec"]
         for name in OUTPUTS:
@@ -476,7 +651,7 @@ class Runtime:
                 if graph is None:
                     # The base slot was probed at selection. A different slot
                     # needs its own check before joining the same preset.
-                    if self.transforms:
+                    if self.transforms and not self.torch_cuda:
                         if __package__:
                             from .precision import supports_decoder
                         else:
@@ -534,10 +709,29 @@ class Runtime:
             hit = cached is not None and (not strict or cached.metadata.get("acceleration") == "graph")
             ordinal = self.device_ids.get(name, 0)
             target = {"device_id": ordinal} if ordinal else {}
+            if self.ultra and name == "rvc" and device == "CUDA":
+                target["ultra"] = True
+            if self._waveform and name == "rvc":
+                target["waveform_frames"] = self._waveform
             if hit:
                 run, info = cached.bind(name, frames)
+            elif self.torch_cuda:
+                if __package__:
+                    from . import torch_backend
+                else:
+                    import torch_backend
+                run, info = torch_backend.load_stage(
+                    sys.modules[__name__], name, path, frames, self.transforms.get(name),
+                    self._waveform if name == "rvc" else None, backend="CUDA",
+                    device_id=ordinal, graph=True, strict=self.ultra,
+                    previous=reuse.get("voice") if name == "rvc" and reuse else None)
+            elif device == "ROCm" and (self.tier or rocm.use_hip()):
+                run, info = rocm.load_stage(sys.modules[__name__], name, path, frames, self.tier, **target)
             elif device in ov_devices:
-                run, info = _openvino(core, name, path, frames, device, **({"half": True} if name in self.ov_half else {}))
+                if name in self.ov_mixed and device.startswith("GPU."):
+                    target["mixed"] = self.ov_mixed[name]
+                run, info = _openvino(core, name, path, frames, device, **target,
+                                      **({"half": True} if name in self.ov_half else {}))
             elif device in ("CUDA", "ORT") and (self.parallel or (
                     device == "CUDA" and os.environ.get("VC_HYBRID_ACCEL") in ("graph", "static", "bound"))):
                 stateless = _stateless_onnx(path)
@@ -565,14 +759,14 @@ class Runtime:
             info["precision"] = "h" if name in self.ov_half else self.transforms.get(name, "a")
             if device == "CUDA":
                 info["deviceId"] = ordinal
-            if key and (isinstance(run, _Request) or device == "ORT" or (device == "CUDA" and self.parallel)):
+            if key and (self.torch_cuda or isinstance(run, _Request) or device == "ORT" or (device == "CUDA" and self.parallel)):
                 handle = run.compiled if isinstance(run, _Request) else run
                 self._graphs[name] = cached if hit else _Graph(key, handle, info)
             self._sessions[name] = run
             self._stages[name] = dict(info, init_ms=1000 * (perf_counter() - start), runs=0, reused=hit)
         self.frames = front_frames
 
-    def configure(self, frames, decoder_frames=None, pitch_frames=None):
+    def configure(self, frames, decoder_frames=None, pitch_frames=None, waveform_frames=None):
         if pitch_frames is None:
             pitch_frames = frames
         if decoder_frames is None:
@@ -580,7 +774,12 @@ class Runtime:
         if (frames not in GRAPH_FRAMES or decoder_frames not in GRAPH_FRAMES or decoder_frames > frames
                 or pitch_frames not in GRAPH_FRAMES or pitch_frames > frames):
             raise ValueError("Unsupported Hybrid graph length")
-        if (frames, decoder_frames, pitch_frames) == (self.frames, self.decoder_frames, self.pitch_frames):
+        if (not waveform_frames or waveform_frames >= decoder_frames // 480 + 8
+                or (self.devices["rvc"] == "CUDA" and os.environ.get("VC_HYBRID_ACCEL") != "graph")
+                or os.environ.get("VC_HYBRID_WAVEFORM_TAIL", "1") == "0"):
+            waveform_frames = None
+        if ((frames, decoder_frames, pitch_frames, waveform_frames)
+                == (self.frames, self.decoder_frames, self.pitch_frames, self._waveform)):
             return
         for path in self.paths.values():
             if not path.is_file():
@@ -588,6 +787,7 @@ class Runtime:
         reuse = self._reuse
         self.close()
         self.decoder_frames, self.pitch_frames = decoder_frames, pitch_frames
+        self._waveform = waveform_frames
         try:
             self._load(frames, self.devices, reuse)
         except Exception as exc:
@@ -610,20 +810,37 @@ class Runtime:
         return ("CUDA" in devices and self.parallel != "serial"
                 and os.environ.get("VC_HYBRID_PARALLEL_FRONT", "1") != "0")
 
-    def gpu_pitch(self, feed, window, semitones):
+    def gpu_pitch(self, feed, window, semitones, state):
         pitch, decoder = self._sessions.get("f0"), self._sessions.get("rvc")
         device = self.device_ids.get("f0")
         if (device is None or device != self.device_ids.get("rvc")
                 or not getattr(pitch, "conditioned", False) or not pitch.copy
-                or not getattr(decoder, "copy", None) or pitch.n < window.decoded + 3):
+                or not getattr(decoder, "copy", None) or pitch.n + pitch.history < window.decoded + 3):
             return None
         if self._pitch is None or self._pitch[0] != window:
-            self._pitch = window, cuda_binding.DevicePitch(pitch.n, window, device)
+            self._pitch = window, cuda_binding.DevicePitch(pitch.n, window, device, pitch.history)
         lane = self._pitch[1]
+        if state.device_pitch is not lane:
+            lane.sync_history(state.pitch, upload=True)
+            state.device_pitch = lane
         lane.control[0].fill(2 ** (semitones / 12))
         result = pitch(feed, lane)
         self._stages["f0"]["runs"] += 1
         return result
+
+    def index_units(self, audio):
+        vec = self._sessions.get("vec")
+        if (not isinstance(vec, cuda_binding.Bound) or not vec.copy
+                or vec.result is None or vec.result.data_type() != "tensor(float)"):
+            return None
+        info = self._stages["vec"]
+        if list(audio.shape) != info["inputs"]["audio"] or audio.dtype != np.float32:
+            raise ValueError("Invalid CUDA input")
+        units = vec({"audio": audio}, cuda_binding.HostUnits(self.decoder_frames // 480 + 8))
+        if not np.isfinite(units).all():
+            raise RuntimeError("Invalid ContentVec output")
+        info["runs"] += 1
+        return units
 
     def gpu_features(self, audio):
         vec, decoder = self._sessions.get("vec"), self._sessions.get("rvc")
@@ -658,6 +875,7 @@ class Runtime:
     def info(self):
         devices = dict.fromkeys(stage["device"] for stage in self._stages.values())
         return dict(profile=self.profile, frames=self.frames, device="+".join(devices) or "unloaded",
+                    **({"qualityTier": self.tier, "historyLimitMs": self.history // 48} if self.tier else {}),
                     **({"precision": self.profile[-1].upper()} if self.profile in PRECISION else
                        {"precision": "A"} if self.profile == "cuda-all" else {}),
                     **({"parallelMode": self.parallel} if self.parallel and self.can_share else {}),

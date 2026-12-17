@@ -13,9 +13,9 @@ import sys
 import time
 
 if __package__:
-    from .runtime import OUTPUTS, model_paths, read_model
+    from .runtime import OUTPUTS, model_paths, read_model, tier_shape, _tail_graph
 else:
-    from runtime import OUTPUTS, model_paths, read_model
+    from runtime import OUTPUTS, model_paths, read_model, tier_shape, _tail_graph
 
 
 def main():
@@ -25,6 +25,7 @@ def main():
     parser.add_argument("--frames", type=int, choices=(5760, 9600), required=True)
     parser.add_argument("--platform", required=True, choices=("4000", "5010", "6010"))
     parser.add_argument("--stage", choices=OUTPUTS.keys(), required=True)
+    parser.add_argument("--tier", choices=list("aedfg"), help="Use live stage lengths and waveform cropping")
     parser.add_argument("--verbose", action="store_true", help="Include OpenVINO compiler logs")
     args = parser.parse_args()
 
@@ -41,7 +42,11 @@ def main():
         path = model_paths(args.model, args.pretrain)[args.stage]
         with path.open("rb") as file:
             result["onnx_sha256"] = hashlib.file_digest(file, "sha256").hexdigest()
-        model, inputs, rewrites = read_model(core, args.stage, path, args.frames)
+        frames, tail = tier_shape(args.stage, args.frames, args.tier) if args.tier else (args.frames, None)
+        if args.tier:
+            result.update(tier=args.tier, graphFrames=frames, waveformFrames=tail)
+        source = _tail_graph(path, frames, tail) if tail else path
+        model, inputs, rewrites = read_model(core, args.stage, source, frames)
         result.update(inputs=inputs, output=list(model.output().shape), rewrites=rewrites, step="compile")
         start = time.perf_counter()
         compiled = core.compile_model(model, "NPU", config)
