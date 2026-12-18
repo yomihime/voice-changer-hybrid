@@ -93,6 +93,34 @@ def cards(core=None):
     return sorted(result, key=lambda card: card["id"])
 
 
+def tile_phase(model, ov):
+    """Bound the length of the sample-rate scan without restarting phase."""
+    import numpy as np
+
+    ops = ov.opset13
+    scans = [n for n in model.get_ordered_ops() if n.get_type_name() == "CumSum"]
+    if len(scans) != 2:
+        return 0
+    for n in scans:
+        if (n.friendly_name.removeprefix("vc_fp32_") != "/dec/m_source/l_sin_gen/CumSum_1"
+                or any(n.get_attributes().values())):
+            continue
+        x, axis = n.input_values()
+        if (x.partial_shape.is_dynamic or len(x.shape) != 3 or x.shape[0] != 1 or x.shape[2] != 1
+                or x.element_type != ov.Type.f32 or x.shape[1] < 1600 or x.shape[1] % 160
+                or axis.get_node().get_type_name() != "Constant" or axis.get_node().get_data().item() != 1):
+            continue
+        rows = ops.reshape(x, np.array([-1, 160], np.int64), False)
+        local = ops.cum_sum(rows, np.int64(1))
+        totals = ops.gather(local, np.array([159], np.int64), np.int64(1))
+        carry = ops.cum_sum(totals, np.int64(0), exclusive=True)
+        result = ops.reshape(ops.add(local, carry), np.array(x.shape, np.int64), False)
+        n.output(0).replace(result.output(0))
+        model.validate_nodes_and_infer_types()
+        return 1
+    return 0
+
+
 def prepare_decoder(model, ov):
     """Preserve the scale tensor and align_corners on the 1-D RVC source."""
     import numpy as np

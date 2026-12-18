@@ -171,10 +171,11 @@ def _decoder(path, device, level, tail, previous=None, *, cuda_graph=False, stri
         if meta["embChannels"] != 768 or cpt["config"][2] != 192:
             raise ValueError("Expected an RVC v2 decoder with 192 latent channels")
         net = inference_model(cpt, False, meta, device=device)
-        if cuda_graph:
+        if cuda_graph or torch.version.hip:
             for layer in net.enc_p.encoder.attn_layers:
                 layer.compact_relative = True
-    history = _flow_history(net.flow) if cuda_graph and strict and tail and meta["f0"] else None
+    local_flow = (cuda_graph and strict) or bool(torch.version.hip)
+    history = _flow_history(net.flow) if local_flow and tail and meta["f0"] else None
     flow_frames = tail + history if history is not None else None
     # Share only immutable weights from a matching live graph. Distinct input
     # lengths still get independent graph buffers and no global GPU cache.
@@ -465,4 +466,15 @@ def load_stage(runtime, name, path, frames, level, waveform_frames=None, *, back
         # A shared decoder must consume all temporal inputs from its lane.
         info.update(acceleration="graph", disableTF32=strict and not info.get("waveformTF32", False),
                     stateless=name != "rvc" or {"noise", "phase", "excitation"} <= ports)
+    if backend == "ROCm":
+        # Checked HIP graphs and eager execution use the same immutable
+        # parameters, but never share input buffers or captured replays.
+        if name != "rvc":
+            run.front = fn
+            info["reusedWeights"] = previous is not None
+        else:
+            run.voice = fn.voice
+            info["reusedWeights"] = fn.reused_weights
+            if fn.flow_frames and fn.flow_frames < info["inputs"]["feats"][1]:
+                info["flowFrames"] = fn.flow_frames
     return run, info

@@ -29,7 +29,7 @@ def load(name, path, device, level):
         half = {key for n in graph.node if n.op_type in ("Conv", "ConvTranspose")
                 and _half_block(n.name, level) for key in n.input[1:]}
     weights = {}
-    packed = name == "vec" and not torch.version.hip
+    packed = name == "vec"
     for v in graph.initializer:
         if v.data_type == onnx.TensorProto.FLOAT:
             cpu = torch.from_numpy(numpy_helper.to_array(v).copy())

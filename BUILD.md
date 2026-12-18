@@ -195,6 +195,14 @@ python -m hybrid.tests.benchmark_stream voice.pth pretrain speech.wav --tier a -
 
 同じ音色・GPU・設定・形状のセッションはグラフを共有する。別の形状で再構築するときも、同じモデルの既存エンジンからグループ化済みの重みを引き継げる。`reused` はグラフの再利用、`reusedGroupedWeights` はグラフ作成時の重みの再利用を示す。音声履歴、位相、つなぎ目はセッションごとに管理する。
 
+### CPU・内蔵 GPU・実験的なデバイス
+
+OpenVINO GPU の発振器で分割累積を使うと `pipelineInfo.stages.rvc.phaseTile` が 160 になります。コンパイルできない場合は同じデバイスで再試行し、`phaseTileFallback` に理由を記録します。CPU の並列化を比較するには `VC_HYBRID_PARALLEL_FRONT=0` で直列に戻せます。NPU と ROCm は実験的で、実機未検証です。
+
+OpenVINO GPU 使用分块相位累加时，`pipelineInfo.stages.rvc.phaseTile` 为 160。编译失败会在同一设备重试，原因见 `phaseTileFallback`。设置 `VC_HYBRID_PARALLEL_FRONT=0` 可对照 CPU 串行前端。NPU 和 ROCm 为实验性适配，尚未实机验证。
+
+On OpenVINO GPU, `pipelineInfo.stages.rvc.phaseTile` is 160 when the oscillator uses a tiled scan. A compilation failure triggers a retry on the same device and records the reason in `phaseTileFallback`. Set `VC_HYBRID_PARALLEL_FRONT=0` to compare serial CPU front ends. NPU and ROCm are experimental and unverified on hardware.
+
 ### 別の場所から · 独立检出 · Separate checkout
 
 ```powershell

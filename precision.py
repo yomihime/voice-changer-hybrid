@@ -85,8 +85,85 @@ def _sample_scan(graph, node, scope):
     return False
 
 
-def waveform_tail(data: bytes, frames: int) -> bytes:
-    """Shorten only the local HiFi-GAN convolutions, after the full oscillator and flow."""
+def _flow_tail(graph, frames, total):
+    """Limit the local RVC coupling network, keeping the entire encoder and phase."""
+    latent, mask = "/Mul_2_output_0", "/enc_p/Cast_1_output_0"
+    outputs = {key: n for n in graph.node for key in n.output}
+    flow = [n for n in graph.node if n.name.startswith("/flow/")]
+    end = outputs.get("/Mul_3_output_0")
+    if (not flow or end is None or end.op_type != "Mul"
+            or list(end.input) != ["/flow/flows.0/Concat_output_0", mask]
+            or any(key not in outputs for key in (latent, mask))):
+        return
+
+    internal = {key for n in flow for key in n.output}
+    external = {key for n in flow for key in n.input} - internal
+    fixed = {w.name for w in graph.initializer} | {k for k, n in outputs.items() if n.op_type == "Constant"}
+    if (end.input[0] not in internal or not {latent, mask} <= external
+            or external - fixed - {latent, mask, "/Unsqueeze_output_0"}
+            or any(v.name in internal for v in graph.output)
+            or any(internal.intersection(n.input) for n in graph.node
+                   if not n.name.startswith("/flow/") and "/Mul_3_output_0" not in n.output)):
+        return
+
+    # Only accept channel operations, pointwise activations and symmetric
+    # convolutions of the standard export. Sum all radii as a safe upper
+    # bound even for parallel branches. Unknown exports keep the full flow.
+    constants = {}
+    for n in graph.node:
+        if n.op_type == "Constant" and n.attribute and n.attribute[0].name == "value":
+            value = n.attribute[0].t
+            if value.data_type == T.INT64 and list(value.dims) in ([], [1]):
+                constants[n.output[0]] = int(numpy_helper.to_array(value).item())
+    radius = 0
+    for n in flow:
+        if n.domain not in ("", "ai.onnx"):
+            return
+        if n.op_type == "Conv":
+            attrs = {a.name: helper.get_attribute_value(a) for a in n.attribute}
+            k = attrs.get("kernel_shape")
+            if (k not in ([1], [5]) or attrs.get("strides") != [1] or attrs.get("dilations") != [1]
+                    or attrs.get("pads") != [k[0] // 2] * 2 or "auto_pad" in attrs):
+                return
+            radius += k[0] // 2
+        elif n.op_type in ("Concat", "Split"):
+            if not any(a.name == "axis" and a.i == 1 for a in n.attribute):
+                return
+        elif n.op_type == "Unsqueeze":
+            if n.input[0] not in constants:
+                return
+            constants[n.output[0]] = constants[n.input[0]]
+        elif n.op_type == "Slice":
+            if len(n.input) < 4 or constants.get(n.input[3]) != 1:
+                return
+        elif n.op_type not in ("Constant", "Shape", "ConstantOfShape", "Add", "Mul", "Sub",
+                               "Exp", "Neg", "Tanh", "Sigmoid"):
+            return
+    count = frames + radius
+    if radius != 24 or count >= total:
+        return
+    # Place both slices immediately before the flow. Its channel flips
+    # and final mask must see the same length as the coupling layers.
+    nodes = []
+    for n in graph.node:
+        if n.output and n.output[0] == flow[0].output[0]:
+            names = ["vc_flow_start", "vc_flow_stop", "vc_flow_axis"]
+            for name, value in zip(names, (-count, 2147483647, 2)):
+                nodes.append(helper.make_node("Constant", [], [name],
+                             value=numpy_helper.from_array(np.array([value], np.int64))))
+            for key in (latent, mask):
+                nodes.append(helper.make_node("Slice", [key, *names], [key + "_flow_tail"]))
+        if n.name.startswith("/flow/") or "/Mul_3_output_0" in n.output:
+            for i, key in enumerate(n.input):
+                if key in (latent, mask):
+                    n.input[i] = key + "_flow_tail"
+        nodes.append(n)
+    del graph.node[:]
+    graph.node.extend(nodes)
+
+
+def waveform_tail(data: bytes, frames: int, *, crop_flow=True) -> bytes:
+    """Keep enough left context for both the flow and the local HiFi-GAN convolutions."""
     import json
 
     model = onnx.load_from_string(data)
@@ -142,6 +219,8 @@ def waveform_tail(data: bytes, frames: int) -> bytes:
             or consumers[source] != {f"/dec/noise_convs.{i}/Conv" for i in range(4)}):
         raise ValueError("Unsupported generator layout")
 
+    if crop_flow:
+        _flow_tail(graph, frames, total)
     nodes = []
     for node in graph.node:
         for i, key in enumerate(node.input):
