@@ -89,7 +89,10 @@ class SingleStream(unittest.TestCase):
 
         self.engine.index_path = "in-memory"
         self.engine._index = Index()
+        pitch_requests = []
+        self.sessions.gpu_pitch = lambda *args: pitch_requests.append(args[2])
         self.engine.process(signal, Options(index_rate=1, rmvpe_threshold=.3))
+        self.assertEqual(pitch_requests, [0])
         self.assertAlmostEqual(self.sessions.threshold, .3)
         np.testing.assert_array_equal(self.sessions.feed["feats"][0], features)
         units = self.sessions.run("vec", {})[0, -(win.decoded // 2 + 1):].astype(np.float32)
@@ -100,11 +103,13 @@ class SingleStream(unittest.TestCase):
             return np.stack([self.engine._index.reconstruct(row) for row in rows])
         self.engine._index.reconstruct_batch = batch
         self.engine.process(signal, Options(index_rate=.5, protect=.33))
+        self.assertEqual(pitch_requests, [0])  # Unvoiced protection needs the CPU mask.
         np.testing.assert_array_equal(requests[0], units[:, 0])
         self.assertEqual(self.engine.last["indexDownloadBytes"], units.nbytes)
         np.testing.assert_array_equal(self.sessions.feed["feats"][0], features)
         self.sessions.index_units = lambda audio: self.fail("Unexpected index download")
         self.engine.process(signal)
+        self.assertEqual(pitch_requests, [0, 0])
         self.assertIsNone(self.engine.last["indexDownloadBytes"])
 
     def test_index_blend_matches_expanded_reference(self):
@@ -189,6 +194,28 @@ class SingleStream(unittest.TestCase):
         self.sessions.bad = None
         np.testing.assert_array_equal(self.engine.process(x), expected)
 
+    def test_resident_features_advance_noise_once_and_recover_on_failure(self):
+        x = np.full(9600, 990, np.int16)
+        expected = [self.engine.process(x) for _ in range(3)]
+        self.engine.reset()
+        self.sessions.parallel_front = True
+
+        def resident(audio):
+            units = self.sessions.run("vec", {"audio": audio})[0]
+            frames = self.sessions.window.decoded
+            return units.repeat(2, axis=0)[None, -frames-1:-1]
+
+        self.sessions.gpu_features = resident
+        for ref in expected:
+            np.testing.assert_array_equal(self.engine.process(x), ref)
+            self.assertTrue(self.engine.last["gpuFeatures"])
+        self.sessions.bad = "f0"
+        with self.assertRaises(ValueError):
+            self.engine.process(x)
+        self.assertIsNone(self.engine.timeline)
+        self.sessions.bad = None
+        np.testing.assert_array_equal(self.engine.process(x), expected[0])
+
     def test_volume_modes_do_not_bypass_decoder(self):
         win = Window(9600)
         for mode, gain in (("off", 1.), ("sqrt", .5), ("rms", .25)):
@@ -218,6 +245,46 @@ class SingleStream(unittest.TestCase):
         for kwargs in (dict(overlap=0), dict(extra=1200), dict(extra=480960), dict(overlap=48000)):
             with self.assertRaises(ValueError):
                 Options(**kwargs)
+
+    def test_pending_mix_spans_packets_without_restarting_the_fade(self):
+        from hybrid.stream import OVERLAPS
+        for n in (1920, 3840):
+            for fade in (v for v in OVERLAPS if v > n):
+                win = Window(n, 7680, fade)
+                state = Timeline(win, 0)
+                expected = np.zeros(6*n + fade)
+                ramp = np.sin(np.linspace(0, np.pi / 2, fade)) ** 2
+                for i in range(6):
+                    level = (i+1) / 10
+                    start = i*n
+                    # Independent reference: draw the whole fade on one
+                    # continuous clock, then read exactly one packet.
+                    target = expected[start:start+fade]
+                    target += (level - target) * ramp
+                    expected[start+fade:start+fade+n] = level
+                    y = state.join(np.full(win.decoded*HOP, level, np.float32), 1.)
+                    np.testing.assert_allclose(y, expected[start:start+n], atol=2e-7)
+                    np.testing.assert_allclose(state.tail, expected[start+n:start+n+fade], atol=2e-7)
+                    self.assertFalse(np.shares_memory(y, state.tail))
+                pcm = np.ones(n, np.int16)
+                opts = Options(extra=7680, overlap=fade)
+                first = self.engine.process(pcm, opts)
+                self.assertEqual(self.engine.last["overlapSamples"], fade)
+                self.engine.reset()
+                np.testing.assert_array_equal(first, self.engine.process(pcm, opts))
+                self.engine.reset()
+
+    def test_sola_retains_a_near_tied_pitch_period(self):
+        win = Window(1920)
+        state = Timeline(win, 0)
+        signal = np.sin(2*np.pi*np.arange(win.decoded*HOP)/192).astype(np.float32)
+        search = signal[-win.block-win.overlap-SEARCH:]
+        # 372 is closer to the search center than 180, but jumping an
+        # entire period would not improve the waveform match.
+        state.offset = 180
+        state.tail = search[180:180+win.overlap].copy()
+        state.join(signal, 1.)
+        self.assertLessEqual(abs(state.offset - 180), 1)
 
     def test_wsola_repairs_only_the_overlap_and_preserves_the_packet_clock(self):
         from hybrid.stream import OVERLAPS, _similarity
@@ -304,7 +371,7 @@ class SingleStream(unittest.TestCase):
         rng = np.random.default_rng(269)
         for block in (1920, 9600, 48000):
             for tier, history in CUDA_HISTORY_MS.items():
-                win = Window(block, 480000, min(block, 4800), history * 48)
+                win = Window(block, 480000, 4800, history * 48)
                 self.assertEqual(win.waveform, win.hop + 40)
                 self.assertEqual(win.waveform == win.decoded, tier == "G")
                 full, short = Timeline(win, 1), Timeline(win, 1)
@@ -319,6 +386,26 @@ class SingleStream(unittest.TestCase):
                     np.testing.assert_array_equal(full.tail, short.tail)
                     self.assertEqual(full.offset, short.offset)
         self.assertEqual(Window(9600, 7680).waveform, 32)
+
+    def test_fast_waveform_keeps_pitch_phase_and_full_fade(self):
+        from hybrid.stream import CONTEXTS
+        rng = np.random.default_rng(327)
+        for block in BLOCKS:
+            for extra in CONTEXTS:
+                win = Window(block, extra, 4800, fast_waveform=True)
+                full = Window(block, extra, 4800)
+                self.assertEqual(win.waveform, min(win.decoded, win.hop + 20))
+                self.assertEqual((win.pitch_window, win.phase_anchor, win.decoded),
+                                 (full.pitch_window, full.phase_anchor, full.decoded))
+                self.assertGreaterEqual(win.waveform * HOP, block + win.overlap + SEARCH)
+            a, b = Timeline(full, 1), Timeline(win, 1)
+            for _ in range(2):
+                x = rng.integers(-16000, 16000, size=block, dtype=np.int16)
+                a.push(x)
+                b.push(x)
+                y = rng.standard_normal(win.decoded * HOP, dtype=np.float32)
+                np.testing.assert_array_equal(a.join(y, .5), b.join(y[-win.waveform * HOP:], .5))
+                np.testing.assert_array_equal(a.tail, b.tail)
 
     def test_rms_reference_tracks_feature_grid_without_adding_output_delay(self):
         win = Window(9600)
@@ -446,7 +533,7 @@ class SingleStream(unittest.TestCase):
         rng = np.random.default_rng(91)
         for size in BLOCKS:
             for extra in (7680, 144000):
-                win = Window(size, extra, min(size, OVERLAP))
+                win = Window(size, extra, OVERLAP)
                 wet, dry = rng.standard_normal((2, win.decoded * HOP), dtype=np.float32)
                 start = wet.size - size - win.overlap - SEARCH
                 for mix in (0., .5, 1.):
@@ -472,7 +559,7 @@ class SingleStream(unittest.TestCase):
     def test_exact_file_length_and_tail(self):
         class Delayed:
             def reset(self):
-                self.buf = np.zeros(DELAY + min(size, OVERLAP) + SEARCH, np.int16)
+                self.buf = np.zeros(DELAY + OVERLAP + SEARCH, np.int16)
 
             def process(self, pcm, options):
                 data = np.concatenate((self.buf, pcm))

@@ -4,7 +4,9 @@
 
 Hybrid 是 [Voice Changer](https://github.com/yomihime/voice-changer) 的实时变声引擎。手里有喜欢的音色了？看一眼文件名末尾的 PTH、ONNX 或 ZIP，就知道从哪里开始啦。
 
-**1.16.0 目前是开发版。** 运行时选择需要配套的 Client 和 Server。使用 Alpha 1 的话，先看[对应的准备步骤](https://github.com/yomihime/voice-changer/blob/master/docs/windows-setup.zh-CN.md#pth)就好。
+**Hybrid 1.17.0 · Beta 3**　更新 Client 和 Server 后，记得在 Server 里单独更新 Hybrid 1.17.0。
+
+Hybrid 的 RVC 用 40 或 80 ms 分块时，也可以保留 85 ms 交叉淡化。 PyTorch CUDA 优化了长上下文和超级性能 G 的处理速度。在意高音细节的话，推荐使用质量 E。 多人共用时，Server 可以合并处理音高估计。这个选项会额外占用显存，默认关闭。
 
 ## 先选需要的那一项
 

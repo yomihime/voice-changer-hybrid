@@ -521,6 +521,10 @@ class Runtime:
             variant.startswith("torch-") and self.paths["rvc"].suffix.lower() == ".pth"
             and not (mix and "ROCm" in mix[0]))
         self.route, self.transforms, self.device_ids = mix or (PROFILES[profile], PRECISION.get(profile, {}), {})
+        # Only named presets opt into mixed RMVPE. An explicit per-stage
+        # precision (including a manually selected FP32 stage) takes priority.
+        self.mixed_pitch = (self.torch_cuda and profile in ("cuda-all-e", "cuda-all-d")
+                            and os.environ.get("VC_HYBRID_TORCH_RMVPE", "1") != "0")
         if self.transforms and (devices or fallback or os.environ.get("VC_HYBRID_ACCEL") != "graph"):
             raise ValueError("Hybrid precision presets require CUDA Graph without fallback or device overrides")
         self.devices = dict(zip(OUTPUTS, self.route))
@@ -539,6 +543,10 @@ class Runtime:
                                 os.environ.get("VC_HYBRID_ACCEL") != "graph"):
             raise ValueError("PyTorch CUDA requires a dedicated all-CUDA graph route")
         self.tier = quality_tier(profile)
+        # The native client encodes G on secondary cards as an explicit mix.
+        self.fast_waveform = (self.torch_cuda and self.tier in (None, "g")
+                              and self.transforms == PRECISION["cuda-all-g"]
+                              and len(set(self.device_ids.values())) == 1)
         self.ov_mixed = {k: level for k, level in PRECISION.get("cuda-all-" + (self.tier or ""), {}).items()
                          if k in self.ov_half and k in ("rvc", "f0")}
         self.history = DECODER_HISTORY
@@ -608,12 +616,21 @@ class Runtime:
             if standby:
                 self._reuse[standby.key] = standby
 
+    def _precision(self, name):
+        if name == "f0" and self.mixed_pitch:
+            return "f"
+        return self.ov_mixed.get(name, "h") if name in self.ov_half else self.transforms.get(name)
+
+    def _torch_strict(self, name):
+        return self.ultra or (name == "f0" and self.mixed_pitch)
+
     def _key(self, name, path, frames):
-        precision = self.ov_mixed.get(name, "h") if name in self.ov_half else self.transforms.get(name)
+        precision = self._precision(name)
         key = _graph_key(name, self.devices[name], path, frames, precision, self.device_ids.get(name),
                          ultra=self.ultra)
         if self.torch_cuda:
-            return (*key, "pytorch", self.ultra, frames, self._waveform if name == "rvc" else None)
+            batch = name == "f0" and os.environ.get("VC_HYBRID_PITCH_BATCH") == "1"
+            return (*key, "pytorch", self._torch_strict(name), frames, self._waveform if name == "rvc" else None, batch)
         # ORT normally accepts dynamic frames. A cropped graph is static.
         return (*key, frames, self._waveform) if key and name == "rvc" and self._waveform else key
 
@@ -721,9 +738,9 @@ class Runtime:
                 else:
                     import torch_backend
                 run, info = torch_backend.load_stage(
-                    sys.modules[__name__], name, path, frames, self.transforms.get(name),
+                    sys.modules[__name__], name, path, frames, self._precision(name),
                     self._waveform if name == "rvc" else None, backend="CUDA",
-                    device_id=ordinal, graph=True, strict=self.ultra,
+                    device_id=ordinal, graph=True, strict=self._torch_strict(name),
                     previous=reuse.get("voice") if name == "rvc" and reuse else None)
             elif device == "ROCm" and (self.tier or rocm.use_hip()):
                 run, info = rocm.load_stage(sys.modules[__name__], name, path, frames, self.tier, **target)
@@ -756,7 +773,10 @@ class Runtime:
                 if strict:
                     raise ValueError("CUDA graph unavailable for preset")
                 run, info = _ort(name, path, frames, device, self.cuda_dll_dir, **target)
-            info["precision"] = "h" if name in self.ov_half else self.transforms.get(name, "a")
+            # The client validates the public route (including E/D's 'a'
+            # pitch stage). PyTorch reports the internal convolution plan
+            # separately in graphPrecision, also used for graph isolation.
+            info["precision"] = "h" if name in self.ov_half else self.transforms.get(name) or "a"
             if device == "CUDA":
                 info["deviceId"] = ordinal
             if key and (self.torch_cuda or isinstance(run, _Request) or device == "ORT" or (device == "CUDA" and self.parallel)):
@@ -807,8 +827,15 @@ class Runtime:
     @property
     def parallel_front(self):
         devices = {self._stages[k]["device"] for k in ("vec", "f0")}
-        return ("CUDA" in devices and self.parallel != "serial"
-                and os.environ.get("VC_HYBRID_PARALLEL_FRONT", "1") != "0")
+        flag = os.environ.get("VC_HYBRID_PARALLEL_FRONT")
+        if self.parallel == "serial" or flag == "0":
+            return False
+        if "CUDA" in devices or flag == "1":
+            return True
+        # ORT CPU uses a bounded pool per session. Avoid oversubscribing
+        # small machines or running two jobs on a single OpenVINO GPU.
+        return (devices == {"CPU"} and (os.cpu_count() or 1) >= 8
+                and all(self._stages[k].get("runtime") == "onnxruntime" for k in ("vec", "f0")))
 
     def gpu_pitch(self, feed, window, semitones, state):
         pitch, decoder = self._sessions.get("f0"), self._sessions.get("rvc")
@@ -828,15 +855,22 @@ class Runtime:
         self._stages["f0"]["runs"] += 1
         return result
 
+    def pack_index(self, units, nearest, pitch, options):
+        pack = getattr(self._sessions.get("rvc"), "pack_index", None)
+        return pack(units, nearest, pitch, options) if pack is not None else None
+
     def index_units(self, audio):
         vec = self._sessions.get("vec")
-        if (not isinstance(vec, cuda_binding.Bound) or not vec.copy
-                or vec.result is None or vec.result.data_type() != "tensor(float)"):
+        captured = getattr(vec, "device_features", False)
+        if not captured and (not isinstance(vec, cuda_binding.Bound) or not vec.copy
+                             or vec.result is None or vec.result.data_type() != "tensor(float)"):
             return None
         info = self._stages["vec"]
         if list(audio.shape) != info["inputs"]["audio"] or audio.dtype != np.float32:
             raise ValueError("Invalid CUDA input")
-        units = vec({"audio": audio}, cuda_binding.HostUnits(self.decoder_frames // 480 + 8))
+        n = self.decoder_frames // 480 + 8
+        units = (vec({"audio": audio}, index_frames=n) if captured else
+                 vec({"audio": audio}, cuda_binding.HostUnits(n)))
         if not np.isfinite(units).all():
             raise RuntimeError("Invalid ContentVec output")
         info["runs"] += 1
@@ -845,14 +879,25 @@ class Runtime:
     def gpu_features(self, audio):
         vec, decoder = self._sessions.get("vec"), self._sessions.get("rvc")
         device_id = self.device_ids.get("vec")
-        if (device_id is None or self.device_ids.get("rvc") != device_id
-                or not getattr(vec, "copy", None) or not getattr(decoder, "copy", None)):
+        # HIP currently exposes just device 0. Both graphs must have passed
+        # checked replay. A mixed MIGraphX or eager decoder needs host arrays.
+        hip = (self.devices["vec"] == self.devices["rvc"] == "ROCm"
+               and all(self._stages[k].get("acceleration") == "hip-graph" for k in ("vec", "rvc")))
+        if not hip and (device_id is None or self.device_ids.get("rvc") != device_id):
             return None
-        if self._features is None:
-            self._features = cuda_binding.Features(self.decoder_frames, device_id)
+        if self.torch_cuda or hip:
+            if not getattr(vec, "device_features", False) or os.environ.get("VC_HYBRID_TORCH_FEATURES", "1") == "0":
+                return None
+        elif not getattr(vec, "copy", None) or not getattr(decoder, "copy", None):
+            return None
         if list(audio.shape) != self._stages["vec"]["inputs"]["audio"] or audio.dtype != np.float32:
             raise ValueError("Invalid CUDA input")
-        result = vec({"audio": audio}, self._features)
+        if self.torch_cuda or hip:
+            result = vec({"audio": audio}, feature_frames=self._stages["rvc"]["inputs"]["feats"][1])
+        else:
+            if self._features is None:
+                self._features = cuda_binding.Features(self.decoder_frames, device_id)
+            result = vec({"audio": audio}, self._features)
         self._stages["vec"]["runs"] += 1
         return result
 

@@ -4,7 +4,9 @@
 
 Hybrid turns your speech into the voice you choose in [Voice Changer](https://github.com/yomihime/voice-changer). Found a voice you like? Take a peek at the end of its filename to get started.
 
-**1.16.0 is a development build.** Runtime selection needs matching Client and Server builds. Using Alpha 1? Follow the [setup steps for your model](https://github.com/yomihime/voice-changer/blob/master/docs/windows-setup.en.md#pth).
+**Hybrid 1.17.0 · Beta 3**　Update Client and Server, then update Hybrid to 1.17.0 in Server.
+
+Hybrid RVC can keep an 85 ms crossfade with 40 or 80 ms blocks. PyTorch CUDA speeds up long contexts and Ultra Performance G. Choose Quality E if high notes sound different. Server can batch pitch estimation across concurrent streams. This uses extra GPU memory and is off by default.
 
 ## Start with your voice file
 

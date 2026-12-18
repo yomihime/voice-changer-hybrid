@@ -29,16 +29,31 @@ def load(name, path, device, level):
         half = {key for n in graph.node if n.op_type in ("Conv", "ConvTranspose")
                 and _half_block(n.name, level) for key in n.input[1:]}
     weights = {}
+    packed = name == "vec" and not torch.version.hip
     for v in graph.initializer:
         if v.data_type == onnx.TensorProto.FLOAT:
             cpu = torch.from_numpy(numpy_helper.to_array(v).copy())
-            weights[v.name] = (cpu.half() if v.name in half else cpu).to(device)
+            value = cpu.half() if v.name in half else cpu
+            pending = packed and any(k + "_proj" in v.name for k in "qkv")
+            weights[v.name] = value if pending else value.to(device)
     if name == "vec":
-        return _content(weights, level)
-    return _pitch(graph.node, weights)
+        if packed:
+            _pack_qkv(weights, device)
+        return _content(weights, level, packed)
+    return _pitch(graph.node, weights, fast=level == "g" and not torch.version.hip)
 
 
-def _content(w, level):
+def _pack_qkv(weights, device):
+    # Pack on the host once. Each layer reads the full, freshly normalized
+    # history once for all three projections, without caching stale keys.
+    for i in range(12):
+        for pattern in (f"/hubert/encoder/layers.{i}/attention/{{}}_proj/Transpose_output_0",
+                        f"hubert.encoder.layers.{i}.attention.{{}}_proj.bias"):
+            parts = [weights.pop(pattern.format(k)) for k in "qkv"]
+            weights[pattern.format("qkv")] = torch.cat(parts, dim=-1).to(device)
+
+
+def _content(w, level, packed=False):
     def norm(x, name):
         return F.layer_norm(x.float(), (x.size(-1),), w[name + ".weight"], w[name + ".bias"])
 
@@ -64,8 +79,9 @@ def _content(w, level):
         with torch.autocast("cuda", enabled=level == "e"):
             for i in range(12):
                 layer = f"hubert.encoder.layers.{i}."
-                qkv = [linear(x, layer + "attention." + k + "_proj").view(1, -1, 12, 64).transpose(1, 2)
-                       for k in ("q", "k", "v")]
+                projections = (linear(x, layer + "attention.qkv_proj").chunk(3, dim=-1) if packed else
+                               [linear(x, layer + "attention." + k + "_proj") for k in "qkv"])
+                qkv = [p.view(1, -1, 12, 64).transpose(1, 2) for p in projections]
                 y = F.scaled_dot_product_attention(*qkv).transpose(1, 2).reshape_as(x)
                 x = norm(x + linear(y, layer + "attention.out_proj"), layer + "layer_norm")
                 y = F.gelu(linear(x, layer + "feed_forward.intermediate_dense"))
@@ -95,14 +111,22 @@ def _half_block(name, level):
             and not region.startswith(("encoder/layers.0/", "decoder/layers.4/")))
 
 
-def _operator(node, w):
+def _operator(node, w, *, fast=False):
     op = node.op_type
     if op in ("Conv", "ConvTranspose"):
         weight, *bias = [w[k] for k in node.input[1:]]
+        # G keeps the convolution output in its native precision through
+        # adjacent activations. Cast at the next precision boundary only.
+        if fast:
+            weight = weight.contiguous(memory_format=torch.channels_last)
+
+        def output(x):
+            return x if fast else x.float()
+
         if op == "ConvTranspose":
-            return lambda x: F.conv_transpose2d(x.to(weight.dtype), weight, *bias, stride=2,
-                                                padding=1, output_padding=1).float()
-        return lambda x: F.conv2d(x.to(weight.dtype), weight, *bias, padding=weight.size(-1)//2).float()
+            return lambda x: output(F.conv_transpose2d(x.to(weight.dtype), weight, *bias, stride=2,
+                                                       padding=1, output_padding=1))
+        return lambda x: output(F.conv2d(x.to(weight.dtype), weight, *bias, padding=weight.size(-1)//2))
     if op == "BatchNormalization":
         scale, bias, mean, var = (w[k] for k in node.input[1:])
         return lambda x: F.batch_norm(x, mean, var, scale, bias)
@@ -110,7 +134,7 @@ def _operator(node, w):
             "Add": torch.add, "Concat": lambda *xs: torch.cat(xs, 1)}[op]
 
 
-def _pitch(nodes, w):
+def _pitch(nodes, w, *, fast=False):
     window = w[nodes[3].input[2]]
     mel = w["rmvpe.mel_extractor.mel_basis"]
     start, end = nodes[26].output[0], nodes[344].output[0]
@@ -122,7 +146,7 @@ def _pitch(nodes, w):
     for i, n in enumerate(blocks):
         inputs = tuple(k for k in n.input if k in last)
         release = tuple(k for k in inputs if last[k] == i)
-        plan.append((_operator(n, w), inputs, n.output[0], release))
+        plan.append((_operator(n, w, fast=fast), inputs, n.output[0], release))
     gru = _gru(*(w[k] for k in nodes[356].input[1:4]))
     fc, bias = w[nodes[360].input[1]], w["rmvpe.model.fc.1.bias"]
     bins = torch.arange(360, device=window.device)

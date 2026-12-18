@@ -3,5 +3,6 @@
   "engine_id": "rvc-hybrid",
   "entry": "hybrid_worker.py",
   "ipc_version": 1,
+  "pitch_batch": true,
   "capabilities": ["client_device", "pcm_v1"]
 }

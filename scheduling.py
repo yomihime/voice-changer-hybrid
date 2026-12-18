@@ -1,10 +1,61 @@
 """Hybrid admission control. Stats never contain audio, leases or model paths."""
 
 from collections import deque
+from concurrent.futures import Future
 import ctypes as c
 import os
 import threading
 import time
+
+
+class PitchQueue:
+    """Coalesce only requests already waiting for the same RMVPE graph."""
+
+    width = 4
+
+    def __init__(self, single, batch):
+        self.single, self.batch = single, batch
+        self.pending = deque()
+        self.condition = threading.Condition()
+        self.running = False
+
+    def __call__(self, feed):
+        result = Future()
+        with self.condition:
+            self.pending.append((result, feed))
+            self.condition.wait_for(lambda: result.done() or (
+                not self.running and self.pending[0][0] is result))
+            if result.done():
+                return result.result()
+            self.running = True
+            jobs = [self.pending.popleft() for _ in range(min(len(self.pending), self.width))]
+        try:
+            if len(jobs) == 1:
+                result.set_result(self.single(feed))
+            else:
+                import numpy as np
+                # Fixed capture shape. Pad unused rows with silence. Each
+                # threshold broadcasts only over its own lane's frame axis.
+                waves = np.zeros((self.width, feed["waveform"].shape[1]), np.float32)
+                thresholds = np.ones((self.width, 1), np.float32)
+                for i, (_, item) in enumerate(jobs):
+                    waves[i] = item["waveform"][0]
+                    thresholds[i, 0] = item["threshold"].item()
+                hz = self.batch({"waveform": waves, "threshold": thresholds})
+                if hz.shape != (self.width, waves.shape[1] // 160 + 1):
+                    raise RuntimeError("Unexpected batched pitch shape")
+                values = [hz[i:i+1].copy() for i in range(len(jobs))]
+                for (future, _), value in zip(jobs, values):
+                    future.set_result(value)
+        except BaseException as error:
+            for future, _ in jobs:
+                if not future.done():
+                    future.set_exception(error)
+        finally:
+            with self.condition:
+                self.running = False
+                self.condition.notify_all()
+        return result.result()
 
 
 class Resources:

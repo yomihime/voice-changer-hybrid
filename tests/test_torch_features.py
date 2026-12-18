@@ -1,0 +1,87 @@
+"""Opt-in CUDA Graph coverage with synthetic inputs. No model files required."""
+import os
+import unittest
+
+import numpy as np
+
+
+@unittest.skipUnless(os.environ.get("VC_TEST_TORCH_CUDA") == "1", "requires PyTorch CUDA")
+class DeviceFeatures(unittest.TestCase):
+    def setUp(self):
+        import torch
+        from hybrid.torch_backend import _capture
+
+        device = torch.device("cuda", 0)
+        self.vec = _capture("vec", lambda audio: audio * 2, {"audio": [1, 12, 768]}, device, True)
+        self.dec = _capture("rvc", lambda feats: feats + 1, {"feats": [1, 8, 768]}, device, True)
+        self.audio = np.arange(12 * 768, dtype=np.float32).reshape(1, 12, 768)
+
+    def test_replay_after_another_lane_and_half_hop_crop(self):
+        first = self.vec({"audio": self.audio}, feature_frames=8)
+        second = self.vec({"audio": -self.audio}, feature_frames=8)
+        expected = self.audio.repeat(2, axis=1)[:, -9:-1] * 2
+        np.testing.assert_array_equal(self.dec({"feats": second}), 1 - expected)
+        np.testing.assert_array_equal(self.dec({"feats": first}), 1 + expected)
+        np.testing.assert_array_equal(self.vec({"audio": self.audio}), self.audio * 2)
+
+    def test_concurrent_waveform_snapshots_do_not_alias(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def run(i):
+            item = self.vec({"audio": self.audio + i}, feature_frames=8)
+            return self.dec({"feats": item})
+
+        with ThreadPoolExecutor(5) as pool:
+            snapshots = list(pool.map(run, range(40)))
+        for i, result in enumerate(snapshots):
+            expected = (self.audio + i).repeat(2, axis=1)[:, -9:-1] * 2
+            np.testing.assert_array_equal(result, expected + 1)
+
+    def test_bad_shape_and_nonfinite_leading_context(self):
+        with self.assertRaises(ValueError):
+            self.vec({"audio": self.audio}, feature_frames=24)
+        short = self.vec({"audio": self.audio}, feature_frames=4)
+        with self.assertRaises(ValueError):
+            self.dec({"feats": short})
+        self.audio[0, 0, 0] = np.nan
+        invalid = self.vec({"audio": self.audio}, feature_frames=8)
+        with self.assertRaises(RuntimeError):
+            self.dec({"feats": invalid})
+        good = self.vec({"audio": np.zeros_like(self.audio)}, feature_frames=8)
+        np.testing.assert_array_equal(self.dec({"feats": good}), 1)
+
+    def test_index_tail_and_protection_transitions(self):
+        from hybrid.engine import Engine, Options
+        rng = np.random.default_rng(84)
+        x = rng.normal(size=self.audio.shape).astype(np.float32)
+        units = self.vec({"audio": x}, index_frames=8)
+        np.testing.assert_array_equal(units, x[0, -5:] * 2)
+        other = self.vec({"audio": -x}, index_frames=8)
+        for protect in (0., .33, .5):
+            options = Options(index_rate=.43, protect=protect)
+            for hz in (None, np.zeros(8), np.arange(8) % 2, np.array([1, 0, 0, 1, 1, 1, 0, 0])):
+                packed = self.dec.pack_index(units, other, hz, options)
+                expected = Engine._expand(units, other, hz, options)
+                y = self.dec({"feats": packed})
+                np.testing.assert_array_equal(y, expected[None] + 1)
+                if hz is None or protect == .5:
+                    self.assertLess(packed.nbytes, expected.nbytes)
+
+    def test_decoder_uploads_aligned_tails_without_mutating_shared_shapes(self):
+        import torch
+        from hybrid.torch_backend import _capture
+
+        def decoder(noise, excitation):
+            return torch.stack((noise[0, 7, 0], noise[0, 7, -1],
+                                excitation[0, 0, 0], excitation[0, -1, 0]))
+
+        decoder.flow_frames = 84
+        decoder.excitation_frames = 60
+        inputs = {"noise": [1, 192, 1016], "excitation": [1, 1016 * 480, 1]}
+        replay = _capture("rvc", decoder, inputs, torch.device("cuda", 0), True)
+        self.assertEqual(inputs, {"noise": [1, 192, 1016], "excitation": [1, 1016 * 480, 1]})
+        for sign in (1, -1):
+            feed = {k: sign * np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+                    for k, shape in inputs.items()}
+            np.testing.assert_array_equal(replay(feed), sign * np.array([
+                8 * 1016 - 84, 8 * 1016 - 1, (1016 - 60) * 480, 1016 * 480 - 1]))
