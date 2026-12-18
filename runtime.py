@@ -132,6 +132,7 @@ class _Graph:
     key: tuple
     handle: object
     metadata: dict
+    front_key: tuple | None = None
 
     def bind(self, name, frames):
         info = dict(self.metadata)
@@ -521,10 +522,6 @@ class Runtime:
             variant.startswith("torch-") and self.paths["rvc"].suffix.lower() == ".pth"
             and not (mix and "ROCm" in mix[0]))
         self.route, self.transforms, self.device_ids = mix or (PROFILES[profile], PRECISION.get(profile, {}), {})
-        # Only named presets opt into mixed RMVPE. An explicit per-stage
-        # precision (including a manually selected FP32 stage) takes priority.
-        self.mixed_pitch = (self.torch_cuda and profile in ("cuda-all-e", "cuda-all-d")
-                            and os.environ.get("VC_HYBRID_TORCH_RMVPE", "1") != "0")
         if self.transforms and (devices or fallback or os.environ.get("VC_HYBRID_ACCEL") != "graph"):
             raise ValueError("Hybrid precision presets require CUDA Graph without fallback or device overrides")
         self.devices = dict(zip(OUTPUTS, self.route))
@@ -547,6 +544,24 @@ class Runtime:
         self.fast_waveform = (self.torch_cuda and self.tier in (None, "g")
                               and self.transforms == PRECISION["cuda-all-g"]
                               and len(set(self.device_ids.values())) == 1)
+        # Only preset-equivalent single-card routes. Keep G's shorter
+        # synthesis window independent of the residual convolution plan.
+        grouped = os.environ.get("VC_HYBRID_GROUPED")
+        eligible = (self.torch_cuda and len(set(self.device_ids.values())) == 1
+                    and any(self.tier in (None, tier) and self.transforms == PRECISION["cuda-all-" + tier]
+                            for tier in ("d", "f", "g")))
+        self.grouped_decoder = (eligible and grouped == "1" if grouped is not None else
+                                self.fast_waveform and os.environ.get("VC_HYBRID_G_GROUPED") == "1")
+        self.unfold_decoder = (self.torch_cuda and self.ultra and self.tier in (None, "a")
+                               and os.environ.get("VC_HYBRID_A_UNFOLD") == "1")
+        # The native client sends an untagged same-card mix for A on GPU N>0.
+        # Leave explicit primary-card mixes and other tiers untouched.
+        preset_a = (self.torch_cuda and self.ultra and self.tier in (None, "a")
+                    and (profile == "cuda-all" or self.tier == "a" or self.device_ids["rvc"] != 0)
+                    and not self.unfold_decoder and os.environ.get("VC_HYBRID_A_STRICT") != "1")
+        self.mixed_pitch = (self.torch_cuda and (preset_a or profile in ("cuda-all-e", "cuda-all-d"))
+                            and os.environ.get("VC_HYBRID_TORCH_RMVPE", "1") != "0")
+        self.waveform_tf32 = preset_a and os.environ.get("VC_HYBRID_DECODER_TF32") != "0"
         self.ov_mixed = {k: level for k, level in PRECISION.get("cuda-all-" + (self.tier or ""), {}).items()
                          if k in self.ov_half and k in ("rvc", "f0")}
         self.history = DECODER_HISTORY
@@ -592,15 +607,27 @@ class Runtime:
     def waveform_frames(self):
         return self._stages.get("rvc", {}).get("waveformFrames")
 
+    def _offer_fronts(self, reuse):
+        # Share immutable parameters only. Each shape still captures its own
+        # graph, input/output storage, replay lock and optional pitch queue.
+        for graph in self._graphs.values():
+            if graph.front_key is not None:
+                reuse[graph.front_key] = graph.handle.front
+
     def reuse_from(self, active, standby):
         if self.torch_cuda:
             # Reuse compatible captured stages. Each graph guards its own feed
             # buffers, including when shared across independent timelines.
             if active.torch_cuda and not active._reason:
                 self._reuse.update({g.key: g for g in active._graphs.values()})
-                # Reuse just the FP32 parameters. The new graph owns fresh
-                # inputs, outputs, precision settings and temporal state.
-                self._reuse["voice"] = getattr(active._sessions.get("rvc"), "voice", None)
+                active._offer_fronts(self._reuse)
+                # A later source may refer to another slot. Prefer a matching
+                # packed bank. The loader also rechecks the file identity.
+                voice = getattr(active._sessions.get("rvc"), "voice", None)
+                if (voice is not None and self.paths["rvc"].resolve() == active.paths["rvc"].resolve()
+                        and self.device_ids["rvc"] == active.device_ids["rvc"]
+                        and ("voice" not in self._reuse or voice.grouped_stage is not None)):
+                    self._reuse["voice"] = voice
             return
         if active.torch_cuda:
             return
@@ -630,7 +657,9 @@ class Runtime:
                          ultra=self.ultra)
         if self.torch_cuda:
             batch = name == "f0" and os.environ.get("VC_HYBRID_PITCH_BATCH") == "1"
-            return (*key, "pytorch", self._torch_strict(name), frames, self._waveform if name == "rvc" else None, batch)
+            return (*key, "pytorch", self._torch_strict(name), frames, self._waveform if name == "rvc" else None,
+                    batch, name == "rvc" and self.grouped_decoder, name == "rvc" and self.unfold_decoder,
+                    name == "rvc" and self.waveform_tf32)
         # ORT normally accepts dynamic frames. A cropped graph is static.
         return (*key, frames, self._waveform) if key and name == "rvc" and self._waveform else key
 
@@ -721,6 +750,7 @@ class Runtime:
             start = perf_counter()
             path = self.paths[name]
             key = self._key(name, path, frames) if device == self.devices[name] else _graph_key(name, device, path, frames)
+            front_key = None
             cached = reuse.get(key) if reuse and key else None
             strict = device == "CUDA" and bool(self.transforms)
             hit = cached is not None and (not strict or cached.metadata.get("acceleration") == "graph")
@@ -737,11 +767,30 @@ class Runtime:
                     from . import torch_backend
                 else:
                     import torch_backend
-                run, info = torch_backend.load_stage(
-                    sys.modules[__name__], name, path, frames, self._precision(name),
-                    self._waveform if name == "rvc" else None, backend="CUDA",
-                    device_id=ordinal, graph=True, strict=self._torch_strict(name),
-                    previous=reuse.get("voice") if name == "rvc" and reuse else None)
+                args = (sys.modules[__name__], name, path, frames, self._precision(name),
+                        self._waveform if name == "rvc" else None)
+                options = dict(backend="CUDA", device_id=ordinal, graph=True, strict=self._torch_strict(name),
+                               previous=reuse.get("voice") if name == "rvc" and reuse else None)
+                if name != "rvc":
+                    # Keep the file identity, GPU and precision from admission.
+                    # Zero is not a valid graph length.
+                    front_key = self._key(name, path, 0)
+                    options["previous"] = reuse.get(front_key) if reuse else None
+                if name == "rvc" and self.waveform_tf32:
+                    options["waveform_tf32"] = True
+                if name == "rvc" and (self.grouped_decoder or self.unfold_decoder):
+                    plan = "grouped" if self.grouped_decoder else "unfold"
+                    reason = None
+                    try:
+                        run, info = torch_backend.load_stage(*args, **options, **{plan: True})
+                    except RuntimeError as exc:
+                        reason = type(exc).__name__
+                    if reason:
+                        # Release the failed graph's traceback before retrying on the same GPU.
+                        run, info = torch_backend.load_stage(*args, **options)
+                        info[plan + "Fallback"] = reason
+                else:
+                    run, info = torch_backend.load_stage(*args, **options)
             elif device == "ROCm" and (self.tier or rocm.use_hip()):
                 run, info = rocm.load_stage(sys.modules[__name__], name, path, frames, self.tier, **target)
             elif device in ov_devices:
@@ -781,7 +830,7 @@ class Runtime:
                 info["deviceId"] = ordinal
             if key and (self.torch_cuda or isinstance(run, _Request) or device == "ORT" or (device == "CUDA" and self.parallel)):
                 handle = run.compiled if isinstance(run, _Request) else run
-                self._graphs[name] = cached if hit else _Graph(key, handle, info)
+                self._graphs[name] = cached if hit else _Graph(key, handle, info, front_key)
             self._sessions[name] = run
             self._stages[name] = dict(info, init_ms=1000 * (perf_counter() - start), runs=0, reused=hit)
         self.frames = front_frames
@@ -805,6 +854,10 @@ class Runtime:
             if not path.is_file():
                 raise FileNotFoundError(path)
         reuse = self._reuse
+        if self.torch_cuda:
+            self._offer_fronts(reuse)
+        if self.torch_cuda and "voice" not in reuse:
+            reuse["voice"] = getattr(self._sessions.get("rvc"), "voice", None)
         self.close()
         self.decoder_frames, self.pitch_frames = decoder_frames, pitch_frames
         self._waveform = waveform_frames

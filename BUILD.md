@@ -128,11 +128,11 @@ For fades of at least 40 ms, local WSOLA can refine weak SOLA matches. Only the 
 
 ### PyTorch CUDA の計測 · 流式对照 · Streaming benchmark
 
-同じ GPU で index を使わないとき、内容特徴量は GPU 上で受け渡します。PyTorch の高品質 E とバランス D では RMVPE の中間部の畳み込みのみ FP16 を使い、音高推定の TF32 を無効にします。個別指定の `mix-*` には適用しません。
+同じ GPU で index を使わないとき、内容特徴量は GPU 上で受け渡します。PyTorch CUDA の最高品質 A・高品質 E・バランス D では RMVPE の中間部の畳み込みのみ FP16 を使い、音高推定の TF32 を無効にします。同じ GPU を使う A のプリセットは 2 枚目以降にも適用します。
 
-同卡且不用索引时，内容特征保留在 GPU 上。PyTorch 的 E、D 预设只将 RMVPE 中间部分的卷积降到 FP16，音高计算关闭 TF32。单独指定的 `mix-*` 组合保留原有精度。
+同卡且不用索引时，内容特征保留在 GPU 上。PyTorch CUDA 的 A、E、D 预设只将 RMVPE 中间部分的卷积降到 FP16，音高计算关闭 TF32。A 也适用于客户端在其他单张 GPU 上选择的同档预设。
 
-On the same GPU without an index, content features stay on the device. PyTorch presets E and D use FP16 for the intermediate RMVPE convolutions and disable TF32 for pitch. Explicit `mix-*` routes retain their requested precision.
+On the same GPU without an index, content features stay on the device. PyTorch CUDA presets A, E and D use FP16 for the intermediate RMVPE convolutions and disable TF32 for pitch. This includes the client's A preset on secondary GPUs.
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m hybrid.tests.benchmark_stream voice.pth pretrain input.wav --tier e --extra 3 --lanes 1
@@ -146,9 +146,9 @@ To compare synchronized arrivals with evenly spaced ones, run `--block 40 --lane
 
 ### RVC の精度比較 · RVC 精度对照 · RVC precision controls
 
-CUDA と ONNX Runtime CPU では、対応する RVC の位相を既定で FP64 積算します。最高品質 A では PyTorch CUDA の全段、ORT CUDA の復号で TF32 を無効にします。モデルファイルは変更しません。
+CUDA と ONNX Runtime CPU では、対応する RVC の位相を既定で FP64 積算します。最高品質 A の PyTorch CUDA では波形合成の cuDNN 畳み込みだけに TF32 を許可し、特徴抽出と復号前段の精度を保ちます。ORT CUDA の復号では TF32 は無効です。モデルファイルは変更しません。
 
-CUDA 和 ONNX Runtime CPU 默认对兼容的 RVC 模型使用 FP64 相位累加。超级质量 A 档在 PyTorch CUDA 全阶段和 ORT CUDA 解码阶段关闭 TF32。模型文件保持不变。
+CUDA 和 ONNX Runtime CPU 默认对兼容的 RVC 模型使用 FP64 相位累加。超级质量 A 在 PyTorch CUDA 路径仅允许波形合成的 cuDNN 卷积使用 TF32，内容特征、解码前段仍保持严格精度。ORT CUDA 解码仍关闭 TF32。模型文件保持不变。
 
 Compatible RVC decoders on CUDA and ONNX Runtime CPU accumulate phase in FP64 by default. CUDA uses a parallel scan for the known 48 kHz sample integral. Other graphs keep their original execution path. Set overrides before starting the worker. Model files stay intact.
 
@@ -157,11 +157,43 @@ Compatible RVC decoders on CUDA and ONNX Runtime CPU accumulate phase in FP64 by
 | `VC_HYBRID_TORCH_FEATURES` | Set to `0` to run the PyTorch feature transfer through host memory for comparison. |
 | `VC_HYBRID_PITCH_BATCH` | Enable **Inference → Pitch batching** in a compatible Server, or set to `1` before starting the worker to capture an additional PyTorch CUDA Graph for up to four RMVPE requests already waiting on the same graph. Off by default. No extra wait to fill a batch. Check `stages.f0.batchCapacity` or `batchFallback`. Budget extra VRAM per graph shape. |
 | `VC_HYBRID_PARALLEL_FRONT` | Set to `0` for sequential content and pitch extraction or `1` to allow overlap. Explicit serial mode takes priority. Automatic overlap applies to CUDA and to two ONNX Runtime CPU stages on systems with at least eight logical processors. |
-| `VC_HYBRID_TORCH_RMVPE` | Set to `0` before startup for the 1.16.0 pitch settings on PyTorch CUDA E and D. |
+| `VC_HYBRID_A_STRICT` | Set to `1` before startup to restore full FP32 pitch and disable waveform TF32 on PyTorch CUDA A. The experimental unfold path also keeps strict precision. |
+| `VC_HYBRID_TORCH_RMVPE` | Set to `0` before startup for full FP32 pitch on PyTorch CUDA A, E and D. |
 | `VC_HYBRID_PHASE64` | Unset for automatic selection. Set to `0` to disable or `1` to require FP64 on eligible RVC routes. Only the two oscillator sums use FP64, including in mixed CUDA presets. Check `stages.rvc.phase64` and `phase64Fallback` for the actual result. |
-| `VC_HYBRID_DECODER_TF32` | Unset disables TF32 for the RVC decoder only on `cuda-all` and the equivalent same-card `mix-gNa-gNa-gNa` route (N is the GPU index). Set `0` to disable it for all FP32 CUDA decoders or `1` to keep the runtime default. Feature extraction, pitch prediction and mixed-precision decoders are unaffected. |
+| `VC_HYBRID_DECODER_TF32` | On PyTorch CUDA A, `0` disables the waveform-only exception. Inspect `stages.rvc.waveformTF32` to see whether it is permitted. On ORT, leaving this unset disables TF32 for the RVC decoder only on `cuda-all` and the equivalent same-card `mix-gNa-gNa-gNa` route (N is the GPU index). Set `0` to disable it for all FP32 CUDA decoders or `1` to keep the runtime default. Feature extraction, pitch prediction and mixed-precision decoders are unaffected. |
 
 For index comparisons, `stream.indexDownloadBytes` counts the ContentVec tail on supported device paths. `stream.indexUploadBytes` counts packed features and row indices for a captured PyTorch decoder. These are logical payload sizes. A null value means this path was not used. Index lookup can run alongside pitch estimation. Its time in `stream.ms.index` is included in `stream.ms.front`.
+
+### PyTorch CUDA の最速 G を比較する
+
+Host のルートから標準の RVC v2 PTH と 48 kHz モノラル PCM16 WAV を指定する。比較音声と JSON の出力先には新しいフォルダー名を使う。
+
+```powershell
+python -m hybrid.tests.benchmark_residuals voice.pth pretrain speech.wav comparison --mask grouped 7776 6666
+python -m hybrid.tests.benchmark_pitch_phase pretrain/rmvpe.onnx speech.wav --block 200
+```
+
+最初のコマンドは各段の分岐を幅 3・7・11 の順に 1・2・4 で表す。各桁が 1 段に対応し、7 は全分岐、6 は幅 7 と 11 を使う。`--mask` を省くと各分岐を一つずつ外す。`grouped` は全分岐のまま畳み込みをまとめる。二つ目は FP32 を基準に、G とエンコーダーの残差加算だけを FP32 に戻す案を比較する。音高判定の差と次のブロックに残る位相差を別々に表示する。
+
+### CUDA の残差畳み込みを比較する
+
+同一 GPU 上の PyTorch CUDA Graph と、標準構成の 4 段 NSF デコーダーが対象。通常の設定では無効。Worker 起動前に次の環境変数で有効にできる。
+
+| 環境変数 | 対象 | 動作 |
+|---|---|---|
+| `VC_HYBRID_GROUPED=1` | D・F・G | 全分岐のカーネル幅を揃え、FP16 でまとめて計算する。 |
+| `VC_HYBRID_A_UNFOLD=1` | A | 元のカーネル幅のまま入力を展開し、FP32 の行列積で計算する。TF32 は無効。 |
+
+明示的に 0 を指定すると通常経路に戻る。旧 `VC_HYBRID_G_GROUPED` は新しい分岐設定が未指定の場合に G のみに適用する。E と他の実行環境には影響しない。未対応の構成やグラフ作成時の実行エラーでは同じ GPU 上で通常の畳み込みを使う。`pipelineInfo.stages.rvc` の `groupedResiduals` と `unfoldResiduals` で実際の経路を確認できる。
+
+```powershell
+python -m hybrid.tests.benchmark_stream voice.pth pretrain speech.wav --tier g --residuals grouped --lanes 5 --pacing sync
+python -m hybrid.tests.benchmark_stream voice.pth pretrain speech.wav --tier a --residuals unfold
+```
+
+同じ条件で `--residuals stock` に切り替えて比較する。同期送信は `sync`、等間隔にずらす場合は `staggered` を指定する。計測値は送信予定時刻から処理終了まで。メモリは PyTorch の割り当て量で、ドライバーを含むプロセス全体の使用量とは異なる。
+
+同じ音色・GPU・設定・形状のセッションはグラフを共有する。別の形状で再構築するときも、同じモデルの既存エンジンからグループ化済みの重みを引き継げる。`reused` はグラフの再利用、`reusedGroupedWeights` はグラフ作成時の重みの再利用を示す。音声履歴、位相、つなぎ目はセッションごとに管理する。
 
 ### 別の場所から · 独立检出 · Separate checkout
 

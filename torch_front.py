@@ -53,6 +53,18 @@ def _pack_qkv(weights, device):
             weights[pattern.format("qkv")] = torch.cat(parts, dim=-1).to(device)
 
 
+def _tiled_stride2(x, weight):
+    """Valid width-3, stride-2 convolution. Tile outputs, not input history."""
+    count = (x.size(-1) - 1) // 2
+    step = (count + 3) // 4
+    # Consecutive tiles read one common input. Neither padding nor the
+    # normalization over the complete first-layer sequence changes.
+    return torch.cat([
+        F.conv1d(x[..., 2*i:2*(i+step)+1].contiguous(), weight, stride=2)
+        for i in range(0, count, step)
+    ], dim=-1)
+
+
 def _content(w, level, packed=False):
     def norm(x, name):
         return F.layer_norm(x.float(), (x.size(-1),), w[name + ".weight"], w[name + ".bias"])
@@ -64,8 +76,11 @@ def _content(w, level, packed=False):
     def run(audio):
         x = audio[:, None]
         for i in range(7):
-            x = F.conv1d(x, w[f"hubert.feature_extractor.conv_layers.{i}.conv.weight"],
-                         stride=2 if i else 5)
+            weight = w[f"hubert.feature_extractor.conv_layers.{i}.conv.weight"]
+            if packed and i and x.size(-1) > 8000 and weight.size(-1) == 3:
+                x = _tiled_stride2(x, weight)
+            else:
+                x = F.conv1d(x, weight, stride=2 if i else 5)
             if not i:
                 base = "/hubert/feature_extractor/conv_layers.0/layer_norm/Unsqueeze"
                 x = F.group_norm(x, 512, w[base + "_output_0"].flatten(),
@@ -126,6 +141,19 @@ def _operator(node, w, *, fast=False):
         if op == "ConvTranspose":
             return lambda x: output(F.conv_transpose2d(x.to(weight.dtype), weight, *bias, stride=2,
                                                        padding=1, output_padding=1))
+        if (not fast and weight.is_cuda and not torch.version.hip and weight.dtype == torch.float32
+                and weight.shape == (256, 128, 3, 3) and bias):
+            # cuDNN can reserve ~138 MiB for this small FP32 projection.
+            # Split independent output channels, never the reduction axis.
+            parts = tuple(zip(weight.chunk(2), bias[0].chunk(2)))
+
+            def project(x):
+                x = x.float()
+                if x.shape == (1, 128, 4, 8) and not torch.backends.cudnn.allow_tf32:
+                    return torch.cat([F.conv2d(x, w, b, padding=1) for w, b in parts], 1)
+                return F.conv2d(x, weight, *bias, padding=1)
+
+            return project
         return lambda x: output(F.conv2d(x.to(weight.dtype), weight, *bias, padding=weight.size(-1)//2))
     if op == "BatchNormalization":
         scale, bias, mean, var = (w[k] for k in node.input[1:])

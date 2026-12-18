@@ -16,6 +16,26 @@ class DeviceFeatures(unittest.TestCase):
         self.dec = _capture("rvc", lambda feats: feats + 1, {"feats": [1, 8, 768]}, device, True)
         self.audio = np.arange(12 * 768, dtype=np.float32).reshape(1, 12, 768)
 
+    def test_small_pitch_projection_splits_only_strict_single_frames(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import torch
+        from hybrid.torch_front import _operator
+
+        f = torch.nn.functional
+        node = SimpleNamespace(op_type="Conv", input=["x", "w", "b"])
+        w = torch.randn(256, 128, 3, 3, device="cuda") * .01
+        b = torch.randn(256, device="cuda") * .01
+        run = _operator(node, {"w": w, "b": b})
+        for tf32, batch, calls in ((False, 1, 2), (True, 1, 1), (False, 4, 1)):
+            x = torch.randn(batch, 128, 4, 8, device="cuda")
+            with torch.backends.cudnn.flags(enabled=True, allow_tf32=tf32):
+                expected = f.conv2d(x, w, b, padding=1)
+                with patch.object(f, "conv2d", wraps=f.conv2d) as conv:
+                    value = run(x)
+                    self.assertEqual(conv.call_count, calls)
+                torch.testing.assert_close(value, expected)
+
     def test_replay_after_another_lane_and_half_hop_crop(self):
         first = self.vec({"audio": self.audio}, feature_frames=8)
         second = self.vec({"audio": -self.audio}, feature_frames=8)

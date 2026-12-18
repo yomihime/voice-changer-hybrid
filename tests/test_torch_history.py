@@ -18,6 +18,15 @@ class HistoryTests(unittest.TestCase):
         torch.random.default_generator.manual_seed(198)
         self.torch = torch
 
+    def test_stride_two_tiles_match_full_convolution(self):
+        from hybrid.torch_front import _tiled_stride2
+        torch = self.torch
+        weight = torch.randn(4, 3, 3)
+        for length in (8001, 8050, 10591, 32991, 35200):
+            x = torch.randn(1, 3, length)
+            expected = torch.nn.functional.conv1d(x, weight, stride=2)
+            torch.testing.assert_close(_tiled_stride2(x, weight), expected)
+
     def test_fast_pitch_keeps_half_until_float_boundary(self):
         from hybrid.torch_front import _operator
 
