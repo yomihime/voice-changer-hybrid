@@ -51,6 +51,7 @@ class TorchCUDA(unittest.TestCase):
             self.addCleanup(rt.close)
             self.assertEqual(rt.engine.model.suffix, ".pth")
             self.assertEqual(rt.profile, "cuda-all-e")
+            self.assertTrue(rt.info["clientCapabilities"]["hybridMultiBlockFade"])
             self.assertEqual(rt.capabilities["modelFormats"], {"RVC": ["pth"]})
             self.assertEqual([s["slotIndex"] for s in rt.unavailable], [1])
             self.assertTrue(rt.allows_profile("mix-g1e-g1f-g1d"))
@@ -76,6 +77,66 @@ class TorchCUDA(unittest.TestCase):
         self.assertNotEqual(identity("cuda-all-e"), identity("mix-g1e-g1a-g1a"))
         self.assertNotEqual(identity("cuda-all-d", "f0"), identity("cuda-all-f", "f0"))
         self.assertNotEqual(identity("cuda-all-d", "rvc"), identity("cuda-all-e", "rvc"))
+
+    def test_fast_waveform_only_for_same_card_torch_g(self):
+        for profile in ("cuda-all-g", "mix-g1e-g1g-g1d", "mix-g1e-g1g-g1d-qg"):
+            self.assertTrue(runtime.Runtime("voice.pth", ".", profile).fast_waveform)
+        for profile in ("cuda-all", "cuda-all-e", "cuda-all-d", "cuda-all-f",
+                        "mix-g0e-g1g-g0d", "mix-g0e-g0g-g0d-qf", "mix-g0a-g0g-g0a"):
+            self.assertFalse(runtime.Runtime("voice.pth", ".", profile).fast_waveform)
+        with patch.dict(os.environ, VC_HYBRID_VARIANT="ort-only"):
+            self.assertFalse(runtime.Runtime("voice.onnx", ".", "cuda-all-g").fast_waveform)
+
+    def test_pitch_precision_and_graph_reuse(self):
+        path = Path(__file__)
+        def pitch(profile):
+            rt = runtime.Runtime(path, ".", profile)
+            return rt._precision("f0"), rt._torch_strict("f0"), rt._key("f0", path, 26880)
+
+        quality = pitch("cuda-all-e")
+        self.assertEqual(quality, pitch("cuda-all-d"))
+        self.assertEqual(quality[:2], ("f", True))
+        self.assertEqual(pitch("cuda-all")[:2], (None, True))
+        self.assertEqual(pitch("cuda-all-f")[:2], ("f", False))
+        self.assertNotEqual(quality[2], pitch("cuda-all-f")[2])
+        self.assertEqual(pitch("mix-g0e-g0a-g0a")[:2], (None, False))
+        with patch.dict(os.environ, VC_HYBRID_TORCH_RMVPE="0"):
+            self.assertEqual(pitch("cuda-all-e")[:2], (None, False))
+            self.assertNotEqual(quality[2], pitch("cuda-all-e")[2])
+
+    def test_pitch_graph_does_not_change_native_route_readback(self):
+        backend = Mock()
+        backend.load_stage.side_effect = lambda *args, **kw: (
+            Mock(), dict(graphPrecision=args[4] or "a", device="CUDA"))
+        with patch("hybrid.torch_backend", backend, create=True):
+            for tier, route, graph in (("e", "a", "f"), ("d", "a", "f"),
+                                       ("f", "f", "f"), ("g", "g", "g")):
+                rt = runtime.Runtime("voice.pth", ".", "cuda-all-" + tier)
+                rt.paths["f0"] = Path(__file__)
+                rt.pitch_frames = 26880
+                rt._load(147840, {"f0": "CUDA"})
+                stage = rt.info()["stages"]["f0"]
+                self.assertEqual((stage["precision"], stage["graphPrecision"]), (route, graph))
+
+    def test_torch_features_require_same_gpu_and_decoder_shape(self):
+        for profile in ("cuda-all-e", "mix-g1e-g1a-g0a"):
+            rt = runtime.Runtime("voice.pth", ".", profile)
+            audio = np.zeros((1, 52960), np.float32)
+            vec = Mock(device_features=True)
+            rt._sessions.update(vec=vec, rvc=Mock())
+            rt._stages.update(vec=dict(inputs={"audio": list(audio.shape)}, runs=0),
+                              rvc=dict(inputs={"feats": [1, 316, 768]}))
+            with patch.dict(os.environ, VC_HYBRID_TORCH_FEATURES="0"):
+                self.assertIsNone(rt.gpu_features(audio))
+            if profile.startswith("mix-"):
+                self.assertIsNone(rt.gpu_features(audio))
+                vec.assert_not_called()
+                continue
+            with self.assertRaises(ValueError):
+                rt.gpu_features(audio.astype(np.float64))
+            self.assertIs(rt.gpu_features(audio), vec.return_value)
+            vec.assert_called_once_with({"audio": audio}, feature_frames=316)
+            self.assertEqual(rt._stages["vec"]["runs"], 1)
 
     def test_dual_selection_and_failure_is_atomic(self):
         os.environ.update(VC_HYBRID_VARIANT="torch-ort")

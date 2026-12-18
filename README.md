@@ -4,7 +4,9 @@
 
 [Voice Changer](https://github.com/yomihime/voice-changer) で、あなたの声を好きな音色に変えるエンジンです。お手元のモデルは PTH、ONNX、それとも ZIP？ ファイルの名前の最後を、ちょこっと見てみてね。
 
-**1.16.0 は開発版です。** ランタイムの選択には対応する Client と Server が必要です。配布中の Alpha 1 をお使いなら、[こちらの準備手順](https://github.com/yomihime/voice-changer/blob/master/docs/windows-setup.md#pth)をご覧ください。
+**Hybrid 1.17.0 · Beta 3**　Client と Server を更新したら、Server で Hybrid 1.17.0 も選んでね。
+
+Hybrid の RVC では、40 ms や 80 ms のブロックでもクロスフェードを 85 ms に保てます。 PyTorch CUDA で長めの追加推論や最速 G の処理を軽くしました。高音の細かな違いが気になるときは、高品質 E がおすすめです。 複数人で使うときは、Server で音高の推定をまとめて処理できます。ビデオメモリーを多く使うため、初期設定ではオフです。
 
 ## 最初に選ぶもの
 

@@ -1,4 +1,4 @@
-# Hybrid 1.16.0
+# Hybrid 1.17.0
 
 [日本語](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md)
 
@@ -16,7 +16,7 @@ Check out this repository as `hybrid` under a matching Windows x64 Voice Changer
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m unittest discover -s hybrid/tests
-.\.venv\Scripts\python.exe -B hybrid/build.py dist/hybrid-1.16.0
+.\.venv\Scripts\python.exe -B hybrid/build.py dist/hybrid-1.17.0
 ```
 
 <a id="torch-cuda"></a>
@@ -102,11 +102,11 @@ RVC quality presets decode up to the extra inference time minus 40 ms, subject t
 |---:|---:|---:|---:|---:|
 | 9960 ms | 2960 ms | 1600 ms | 800 ms | 400 ms |
 
-対応する RVC v2 のグラフでは、波形を生成する最後の畳み込みだけを「現在のブロック ＋ 直前の最大 400 ms」に限定します。200 ms のブロックなら最大 600 ms です。音高と位相は元の長さで計算します。実際の波形長は `stream.waveformFrames`（1 フレーム 10 ms）で確認できます。未対応の構造では全区間を生成します。
+対応する RVC v2 のグラフでは、波形を生成する最後の畳み込みだけを「現在のブロック ＋ 直前の最大 400 ms」に限定します。PyTorch CUDA の最速 G では、速度を優先して直前の波形を最大 200 ms に短縮します。200 ms のブロックなら、高速 F で最大 600 ms、最速 G で最大 400 ms を生成します。音高と位相は元の長さで計算します。実際の波形長は `stream.waveformFrames`（1 フレーム 10 ms）で確認できます。未対応の構造では全区間を生成します。
 
-兼容的 RVC v2 计算图 只在最后的波形卷积阶段保留当前分块及最多 400 ms 的历史。200 ms 分块最多生成 600 ms 波形。音高和相位仍按原窗口计算。实际长度见 `stream.waveformFrames`，每帧 10 ms。无法识别的模型结构保留完整波形生成。
+兼容的 RVC v2 计算图在最后的波形卷积阶段保留当前分块及最多 400 ms 的历史。PyTorch CUDA 的超级性能 G 将这段历史缩至最多 200 ms。以 200 ms 分块为例，F 最多生成 600 ms 波形，G 最多生成 400 ms。音高和相位仍按原窗口计算。实际长度见 `stream.waveformFrames`，每帧 10 ms。无法识别的模型结构保留完整波形生成。
 
-Compatible RVC v2 graphs run the final waveform convolutions on the current block and up to 400 ms of history. A 200 ms block generates at most 600 ms of audio. Pitch and phase retain their original windows. `stream.waveformFrames` counts 10 ms frames. Unrecognized layouts retain full synthesis.
+Compatible RVC v2 graphs run the final waveform convolutions on the current block and up to 400 ms of history. Ultra Performance G on PyTorch CUDA limits this history to 200 ms. For a 200 ms block, F generates up to 600 ms of audio and G up to 400 ms. Pitch and phase retain their original windows. `stream.waveformFrames` counts 10 ms frames. Unrecognized layouts retain full synthesis.
 
 外部から位相を指定できるモデルでは、重なり区間の中央付近で発振器の位相を合わせます。SOLA は通常どおり波形を照合します。クロスフェードが 60 ms 以上で、両側が十分に静かでピークも低い場合は、探索範囲の中央に戻します。
 
@@ -114,31 +114,59 @@ Compatible RVC v2 graphs run the final waveform convolutions on the current bloc
 
 For models with an explicit phase input, the oscillator aligns near the midpoint of the crossfade. SOLA still matches waveforms. It recenters the search only for fades of at least 60 ms when both sides have low energy and low peaks.
 
+40 ms や 80 ms のブロックでも、指定した 85 ms のクロスフェードを保てます。まだ出力していない部分だけを次のブロックに引き継ぎます。短いブロックほど推論の回数が増えるので、音が途切れるときは少し長くしてみてください。
+
+即使分块只有 40 或 80 ms，也能保留 85 ms 交叉淡化。下一块只会接着混合尚未输出的部分。分块越短，每秒推理次数越多，断音时可以适当加长分块。
+
+With 40 or 80 ms packets the full 85 ms fade carries over to the next packet. Only pending audio is mixed again. Shorter packets require more inferences per second. Increase the packet length if audio drops out. Check `clientCapabilities.hybridMultiBlockFade` and `stream.overlapSamples`.
+
 40 ms 以上のクロスフェードでは、SOLA で一致しにくい箇所だけを WSOLA で補正します。補正は重なり区間に限り、次のブロックの位置を変更しません。
 
 交叉淡化至少 40 ms 时，局部 WSOLA 仅修复 SOLA 对齐后匹配不佳的交界。修复限于重叠区，不移动下一块的位置。
 
 For fades of at least 40 ms, local WSOLA can refine weak SOLA matches. Only the overlap changes. The next packet keeps its original position. `stream.wsola` reports whether the last packet used the refinement.
 
+### PyTorch CUDA の計測 · 流式对照 · Streaming benchmark
+
+同じ GPU で index を使わないとき、内容特徴量は GPU 上で受け渡します。PyTorch の高品質 E とバランス D では RMVPE の中間部の畳み込みのみ FP16 を使い、音高推定の TF32 を無効にします。個別指定の `mix-*` には適用しません。
+
+同卡且不用索引时，内容特征保留在 GPU 上。PyTorch 的 E、D 预设只将 RMVPE 中间部分的卷积降到 FP16，音高计算关闭 TF32。单独指定的 `mix-*` 组合保留原有精度。
+
+On the same GPU without an index, content features stay on the device. PyTorch presets E and D use FP16 for the intermediate RMVPE convolutions and disable TF32 for pitch. Explicit `mix-*` routes retain their requested precision.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m hybrid.tests.benchmark_stream voice.pth pretrain input.wav --tier e --extra 3 --lanes 1
+```
+
+Use a mono PCM16 WAV at 48 kHz. The benchmark feeds 200 ms packets as fast as possible. Try `--block 40 --fade-ms 85` to test shorter packets. Each batch must finish within one packet period. Compare `late_batches` with `late` for individual requests. Use `--extra 10`, `--lanes 1` through `5`, or `--index voice.index` for separate comparisons. Stage timings overlap and include host scheduling. With asynchronous features, the decoder can wait for outstanding work. Peak allocation covers PyTorch tensors only. Set `VC_TEST_TORCH_CUDA=1` to include the synthetic GPU tests in unittest discovery.
+
+For long-context comparisons, run the same input with `--tier a --extra 10` and `--tier e --extra 10`. The benchmark reports `encoder_frames`, `flow_frames` and `waveform_frames` in 10 ms units. A standard 48 kHz pitched model on A with 200 ms packets uses 1016, 84 and 60 respectively. Phase accumulation and encoder attention retain the entire conditioning history. The flow window depends on the actual convolution stack. A shorter history or an unrecognized stack can leave the flow at full length.
+
+To compare synchronized arrivals with evenly spaced ones, run `--block 40 --lanes 5` with `--pacing sync` and then `--pacing staggered`. Both replay in real time. Latency includes any backlog from the original release time of each packet. `process_p95_ms` measures only the engine call. These are synthetic arrival patterns and exclude audio devices, client queues and transport.
+
 ### RVC の精度比較 · RVC 精度对照 · RVC precision controls
 
-CUDA と ONNX Runtime CPU では、対応する RVC の位相を既定で FP64 積算します。CUDA ではサンプル単位の長い積算を並列化します。CUDA の最高品質設定では復号のみ TF32 を無効にします。未対応のモデルは元の位相計算を使います。モデルファイルは変更しません。
+CUDA と ONNX Runtime CPU では、対応する RVC の位相を既定で FP64 積算します。最高品質 A では PyTorch CUDA の全段、ORT CUDA の復号で TF32 を無効にします。モデルファイルは変更しません。
 
-CUDA 和 ONNX Runtime CPU 默认对兼容的 RVC 模型使用 FP64 相位累加。CUDA 并行计算长序列。超级质量档默认仅关闭解码器的 TF32，内容特征和音高计算保持原设置。未识别的模型保留原相位计算方式，不修改模型文件。
+CUDA 和 ONNX Runtime CPU 默认对兼容的 RVC 模型使用 FP64 相位累加。超级质量 A 档在 PyTorch CUDA 全阶段和 ORT CUDA 解码阶段关闭 TF32。模型文件保持不变。
 
 Compatible RVC decoders on CUDA and ONNX Runtime CPU accumulate phase in FP64 by default. CUDA uses a parallel scan for the known 48 kHz sample integral. Other graphs keep their original execution path. Set overrides before starting the worker. Model files stay intact.
 
 | Variable | 対象 · 范围 · Scope |
 | --- | --- |
+| `VC_HYBRID_TORCH_FEATURES` | Set to `0` to run the PyTorch feature transfer through host memory for comparison. |
+| `VC_HYBRID_PITCH_BATCH` | Enable **Inference → Pitch batching** in a compatible Server, or set to `1` before starting the worker to capture an additional PyTorch CUDA Graph for up to four RMVPE requests already waiting on the same graph. Off by default. No extra wait to fill a batch. Check `stages.f0.batchCapacity` or `batchFallback`. Budget extra VRAM per graph shape. |
+| `VC_HYBRID_PARALLEL_FRONT` | Set to `0` for sequential content and pitch extraction or `1` to allow overlap. Explicit serial mode takes priority. Automatic overlap applies to CUDA and to two ONNX Runtime CPU stages on systems with at least eight logical processors. |
+| `VC_HYBRID_TORCH_RMVPE` | Set to `0` before startup for the 1.16.0 pitch settings on PyTorch CUDA E and D. |
 | `VC_HYBRID_PHASE64` | Unset for automatic selection. Set to `0` to disable or `1` to require FP64 on eligible RVC routes. Only the two oscillator sums use FP64, including in mixed CUDA presets. Check `stages.rvc.phase64` and `phase64Fallback` for the actual result. |
 | `VC_HYBRID_DECODER_TF32` | Unset disables TF32 for the RVC decoder only on `cuda-all` and the equivalent same-card `mix-gNa-gNa-gNa` route (N is the GPU index). Set `0` to disable it for all FP32 CUDA decoders or `1` to keep the runtime default. Feature extraction, pitch prediction and mixed-precision decoders are unaffected. |
 
-For index comparisons, `stream.indexDownloadBytes` measures only the ContentVec tail read back from a bound CUDA session. A null value means this path was not used. Index lookup can run alongside pitch estimation. Its time in `stream.ms.index` is included in `stream.ms.front`.
+For index comparisons, `stream.indexDownloadBytes` counts the ContentVec tail on supported device paths. `stream.indexUploadBytes` counts packed features and row indices for a captured PyTorch decoder. These are logical payload sizes. A null value means this path was not used. Index lookup can run alongside pitch estimation. Its time in `stream.ms.index` is included in `stream.ms.front`.
 
 ### 別の場所から · 独立检出 · Separate checkout
 
 ```powershell
-python build.py dist/hybrid-1.16.0 --host E:\src\voice-changer
+python build.py dist/hybrid-1.17.0 --host E:\src\voice-changer
 ```
 
-`VERSION` → `rvc-hybrid-engine-1.16.0-windows-x64-cpu.zip` + `SHA256SUMS`
+`VERSION` → `rvc-hybrid-engine-1.17.0-windows-x64-cpu.zip` + `SHA256SUMS`

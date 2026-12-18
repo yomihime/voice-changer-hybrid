@@ -33,7 +33,7 @@ def render(engine, options, source, dest, frames, observe=None):
             raise ValueError("Expected non-empty integer PCM")
         engine.reset()
         pending = left
-        skip = DELAY + min(frames, options.overlap) + SEARCH
+        skip = DELAY + options.overlap + SEARCH
         with wave.open(dest, "wb") as output:
             output.setparams((1, 2, 48000, left, "NONE", ""))
             while pending:

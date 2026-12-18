@@ -92,7 +92,7 @@ class Runtime:
         self.warmed = {}
         pth = not self.shared and (self.policy.torch_cuda or bool(library.checkpoint_exporter()))
         self.capabilities = {
-            "audioEpoch": True, "hybridContext": True,
+            "audioEpoch": True, "hybridContext": True, "hybridMultiBlockFade": True,
             "hybridLongContext": True, "hybridWideWindows": True, "hybridRvcV2": True, "hybridPthImport": pth,
             "modelFormats": {"RVC": ["onnx", "pth"] if pth else ["onnx"] if library.CAN_IMPORT else []},
             "coverUpload": library.CAN_UPLOAD_ICON and not self.shared,
@@ -729,6 +729,14 @@ def main():
     factory = partial(Engine, fallback="cpu") if fallback else Engine
     runtime = Runtime(Path.cwd(), Path(config["pretrain_dir"]), os.environ.get("VC_HYBRID_PROFILE", "cpu"),
                       os.environ.get("VC_HYBRID_SLOT"), factory, Options)
+    # On Windows the first FAISS DLL load on a lane thread can block while
+    # GPU work is in flight. Load the extension once before accepting sessions.
+    # The actual indexes stay lazy and are shared only by related engines.
+    if sys.platform == "win32":
+        try:
+            import faiss
+        except (ImportError, OSError):
+            print("FAISS unavailable. Index mixing requires FAISS.", file=sys.stderr)
     transport = Transport(runtime, config["token"])
     try:
         server = uvicorn.Server(uvicorn.Config(
