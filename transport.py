@@ -142,7 +142,10 @@ class Stream:
             received = received if received is not None else started
             period = self.runtime.frames / 48000
             self.window.due = received + period
-            output = self.runtime.process(np.frombuffer(pcm, dtype="<i2").copy())
+            try:
+                output = self.runtime.process(np.frombuffer(pcm, dtype="<i2").copy())
+            finally:
+                self.window.due = None
             finished = time.perf_counter()
             self.window.record(received, started, finished, period)
             return output, started, finished
@@ -332,14 +335,16 @@ class Transport(Stream):
         cards = self.monitored_cards(profile)
         if self.runtime.policy.enabled:
             mode = "threads" if cards else "cpu"
-        result = self.scheduler.snapshot(self.lanes, mode, switching=switching, monitor_cuda=cards)
+        result = self.scheduler.snapshot(self.lanes, mode, switching=switching, monitor_cuda=cards,
+                                         target=profile or self.runtime.profile)
         if profile is None and self.runtime.policy.enabled and self.lanes:
             # Public load describes the active lanes. The admission hint is for
             # a client following the default route, never an unrelated card.
             default = gpu_ids(self.runtime.profile)
             if default != cards:
                 result["reason"] = self.scheduler.snapshot(
-                    self.lanes, "threads" if default else "cpu", switching=switching, monitor_cuda=default
+                    self.lanes, "threads" if default else "cpu", switching=switching, monitor_cuda=default,
+                    target=self.runtime.profile
                 )["reason"]
         return result
 

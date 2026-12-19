@@ -162,7 +162,77 @@ def _flow_tail(graph, frames, total):
     graph.node.extend(nodes)
 
 
-def waveform_tail(data: bytes, frames: int, *, crop_flow=True) -> bytes:
+def _trim_residuals(graph, frames, hop):
+    """Trim the left side of the four upsampling stages on the original time grid."""
+    if (graph.output[0].name != "audio" or len(graph.output[0].type.tensor_type.shape.dim) != 1
+            or any("audio" in n.input for n in graph.node)):
+        return False
+    stages = {f"/dec/Add_{1 + i*3}": i for i in range(4)}
+    nodes = []
+    seen = []
+    scales = (hop // 40, hop // 4, hop // 2, hop)
+    # Keep 240 ms before the first residuals, then 180 ms. Recompute
+    # the padding boundary through the actual kernels and reject unknown paths.
+    cuts = (16, 22, 22, 22)
+    margin = {"/Mul_3_output_0": 0, "/dec/Transpose_output_0": 0}
+    constants = []
+
+    def constant(key, values):
+        constants.append(helper.make_node("Constant", [], [key],
+                                         value=numpy_helper.from_array(np.array(values, np.int64))))
+        return key
+
+    for original in graph.node:
+        inputs = [x for x in original.input if x in margin]
+        if not inputs or original.op_type == "Shape":
+            nodes.append(original)
+            continue
+        width = max(margin[x] for x in inputs)
+        node = original
+        if node.name in stages:
+            i = stages[node.name]
+            suffix = f"_{i}" if i else ""
+            if (node.op_type != "Add" or i != len(seen) or list(node.input) != inputs
+                    or inputs != [f"/dec/Slice{suffix}_output_0", f"/dec/noise_convs.{i}/Conv_output_0"]):
+                return False
+            seen.append(i)
+            width = max(width, cuts[i] * scales[i])
+            node = onnx.NodeProto()
+            node.CopyFrom(original)
+            for j, x in enumerate(inputs):
+                if j == 0 and i and cuts[i] == cuts[i - 1]:
+                    continue
+                name = f"vc_residual_{i}_{j}"
+                args = [x, constant(name + "_start", [-(frames - cuts[i]) * scales[i]]),
+                        constant(name + "_end", [2147483647]), constant(name + "_axis", [2])]
+                nodes.append(helper.make_node("Slice", args, [name]))
+                node.input[j] = name
+        elif node.op_type in ("ConvTranspose", "Conv"):
+            attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+            stride, = attrs.get("strides", [1])
+            left = attrs.get("pads", [0])[0]
+            if node.op_type == "ConvTranspose":
+                width = width * stride + attrs.get("dilations", [1])[0] * (attrs["kernel_shape"][0] - 1) - left
+            else:
+                width = (width + left + stride - 1) // stride
+        nodes.append(node)
+        margin[original.output[0]] = width
+    if len(seen) != 4 or margin.get("audio", 26 * hop) > 25 * hop:
+        return False
+    # The streaming ABI returns the original length. Only the discarded
+    # prefix is padded. No padded samples may reach resampling, RMS or SOLA.
+    for n in nodes:
+        if "audio" in n.output:
+            n.output[0] = "vc_residual_audio"
+    pad = constant("vc_residual_pad", [cuts[-1] * hop, 0])
+    nodes.append(helper.make_node("Pad", ["vc_residual_audio", pad], ["audio"]))
+    del graph.node[:]
+    graph.node.extend(constants)
+    graph.node.extend(nodes)
+    return True
+
+
+def waveform_tail(data: bytes, frames: int, *, crop_flow=True, crop_stages=False) -> bytes:
     """Keep enough left context for both the flow and the local HiFi-GAN convolutions."""
     import json
 
@@ -221,6 +291,8 @@ def waveform_tail(data: bytes, frames: int, *, crop_flow=True) -> bytes:
 
     if crop_flow:
         _flow_tail(graph, frames, total)
+    if crop_stages:
+        _trim_residuals(graph, frames, hop)
     nodes = []
     for node in graph.node:
         for i, key in enumerate(node.input):

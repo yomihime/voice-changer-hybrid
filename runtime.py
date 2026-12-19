@@ -184,13 +184,13 @@ def _stateless(model):
     return all(op.get_type_name() not in unsafe for op in model.get_ordered_ops())
 
 
-def _tail_graph(path, frames, waveform_frames):
+def _tail_graph(path, frames, waveform_frames, *, crop_stages=False):
     if __package__:
         from .precision import waveform_tail
     else:
         from precision import waveform_tail
     source, _ = cuda_binding.specialize(path, "rvc", frames, input_shapes, True)
-    return waveform_tail(source, waveform_frames)
+    return waveform_tail(source, waveform_frames, crop_stages=crop_stages)
 
 
 def _openvino(core, name, path, frames, device, *, half=False, waveform_frames=None, mixed=None):
@@ -223,14 +223,16 @@ def _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed=N
                           for c in ov_gpu.cards(core)):
         raise ValueError("OpenVINO GPU or requested precision unavailable")
 
+    crop_stages = device != "NPU" and os.environ.get("VC_HYBRID_TRIM_RESIDUALS", "1") != "0"
+
     def cache_key():
         k = _graph_key(name, device, path, frames, mixed or ("h" if half else None))
-        return (*k, waveform_frames, tile) if name == "rvc" else k
+        return (*k, waveform_frames, tile, crop_stages) if name == "rvc" else k
 
     key = None
     if is_gpu and os.name == "nt" and "VC_HYBRID_POLICY" in os.environ:
         key = cache_key()
-    source = _tail_graph(path, frames, waveform_frames) if waveform_frames else path
+    source = _tail_graph(path, frames, waveform_frames, crop_stages=crop_stages) if waveform_frames else path
     if mixed:
         if __package__:
             from .precision import convert
@@ -257,9 +259,14 @@ def _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed=N
         key = None
     compiled = ov_gpu.cache.load(key, core, target, cfg) if key else None
     imported = compiled is not None
+    disk_hit = None
+    persistent = (is_gpu or device == "NPU") and stateless and ov_gpu.disk_cache() is not None
     try:
         if not imported:
-            compiled = core.compile_model(model, target, cfg)
+            if persistent:
+                compiled, disk_hit = ov_gpu.compile_cached(core, model, target, cfg, cache_key(), ov.get_version())
+            else:
+                compiled = core.compile_model(model, target, cfg)
     except RuntimeError as exc:
         if tiled:
             # Older plugins may not support exclusive CumSum. Retry without
@@ -281,10 +288,12 @@ def _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed=N
         raise RuntimeError(f"Requested {device} for {name}, OpenVINO reports {actual}")
     if key and key != cache_key():
         raise ValueError("Model changed during GPU initialization")
-    if key and not imported:
+    # Re-exporting an imported GPU graph can crash older native plugins.
+    if key and not imported and not persistent:
         ov_gpu.cache.store(key, compiled)
     return _Request(compiled), dict(device=actual[0], runtime="openvino", version=ov.get_version(),
                                     inputs=shapes, rewrites=rewrites, options=cfg, stateless=stateless,
+                                    **({"diskCacheHit": disk_hit} if disk_hit is not None else {}),
                                     **({"phaseTile": 160} if tiled else {}),
                                     **({"graphPrecision": mixed} if mixed else {}),
                                     **({"waveformFrames": waveform_frames} if waveform_frames else {}))
@@ -469,7 +478,8 @@ def _session(name, path, frames, device, cuda_dll_dir, stream, acceleration, tra
                 from .precision import waveform_tail
             else:
                 from precision import waveform_tail
-            source = waveform_tail(source, waveform_frames, crop_flow=device != "CUDA")
+            source = waveform_tail(source, waveform_frames, crop_flow=device != "CUDA",
+                                   crop_stages=device == "ORT" and os.environ.get("VC_HYBRID_TRIM_RESIDUALS", "1") != "0")
         if transform:
             if __package__:
                 from .precision import convert

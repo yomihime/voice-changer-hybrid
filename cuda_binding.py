@@ -322,7 +322,11 @@ class Bound:
         self.session, self.output, self.graph = session, output, graph
         self.device_id = device_id
         self.cuda = cuda_runtime()
-        self.lock = threading.Lock()
+        if __package__:
+            from .scheduling import ReplayQueue
+        else:
+            from scheduling import ReplayQueue
+        self.lock = ReplayQueue()
         # ORT keeps CUDA graph capture state per host thread. Dispatch all
         # runs of this session (including warmup) to one stable owner. Stages
         # have different owners so lanes can still pipeline across stages.

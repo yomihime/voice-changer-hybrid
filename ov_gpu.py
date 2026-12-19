@@ -1,6 +1,9 @@
 """OpenVINO GPU discovery and the RVC sine-source graph adaptation."""
 
 import atexit
+import hashlib
+import os
+from pathlib import Path
 import re
 import tempfile
 from threading import Lock
@@ -61,6 +64,76 @@ class CompiledCache:
 # Keep the cache local to the Worker, off the audio path and out of VRAM.
 cache = CompiledCache()
 atexit.register(cache.close)
+
+
+def disk_cache():
+    """Only use a dedicated, explicitly configured, local per-user directory."""
+    folder = os.environ.get("VC_HYBRID_OV_CACHE_DIR")
+    if not folder:
+        return None
+    root = Path(folder)
+    if not root.is_absolute() or str(root).startswith(("//", "\\\\")):
+        return None
+    return root / "hybrid-ov-v1"
+
+
+def prune(root, budget, keep=None):
+    """Limit native cache entries, leaving unrelated files and active writers alone."""
+    if root.is_symlink() or getattr(root, "is_junction", lambda: False)():
+        return
+    entries = []
+    for path in root.glob("*/*"):
+        if (not re.fullmatch("[a-f0-9]{64}", path.parent.name)
+                or not re.fullmatch(r"[0-9]+\.(blob|cl_cache)", path.name)
+                or path.parent.is_symlink() or path.is_symlink() or not path.is_file()
+                or getattr(path.parent, "is_junction", lambda: False)()):
+            continue
+        stat = path.stat()
+        entries.append((stat.st_mtime_ns, path, stat.st_size))
+    total = sum(size for _, _, size in entries)
+    for _, path, size in sorted(entries):
+        if total <= budget:
+            break
+        if path.parent == keep:
+            continue
+        try:
+            path.unlink()
+            total -= size
+        except OSError:
+            continue
+        try:
+            path.parent.rmdir()
+        except OSError:
+            pass
+
+
+def compile_cached(core, model, target, config, key, version):
+    """Delegate blob format, graph validation and hardware checks to OpenVINO."""
+    root = disk_cache()
+    if root is None:
+        return core.compile_model(model, target, config), None
+    try:
+        budget = max(0, int(os.environ.get("VC_HYBRID_OV_CACHE_MB", "1024"))) * 1024**2
+        if budget:
+            identity = (version, target, key, sorted(config.items()))
+            folder = root / hashlib.sha256(repr(identity).encode()).hexdigest()
+            if any(p.is_symlink() or getattr(p, "is_junction", lambda: False)() for p in (root, folder)):
+                raise ValueError("Cache directory is redirected")
+            folder.mkdir(parents=True, exist_ok=True)
+            compiled = core.compile_model(model, target, dict(config, CACHE_DIR=str(folder)))
+            try:
+                hit = bool(compiled.get_property("LOADED_FROM_CACHE"))
+            except RuntimeError:
+                hit = None
+            try:
+                prune(root, budget)
+            except OSError:
+                pass
+            return compiled, hit
+    except (OSError, ValueError, RuntimeError):
+        # A read-only path or unsupported cache must not disable the device.
+        pass
+    return core.compile_model(model, target, config), None
 
 
 def single_alias(core):
@@ -233,3 +306,15 @@ def expand_pitch_gru(model, ov):
     node.output(0).replace(ops.concat(outputs, 1).output(0))
     model.validate_nodes_and_infer_types()
     return True
+
+
+if __name__ == "__main__":
+    import argparse
+
+    cli = argparse.ArgumentParser(description="Remove native OpenVINO cache entries with the Worker stopped.")
+    cli.add_argument("--clear-cache", action="store_true", required=True)
+    cli.parse_args()
+    directory = disk_cache()
+    if directory is None:
+        cli.error("Set VC_HYBRID_OV_CACHE_DIR to a private absolute directory")
+    prune(directory, 0)

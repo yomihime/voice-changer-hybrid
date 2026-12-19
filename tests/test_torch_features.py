@@ -24,17 +24,31 @@ class DeviceFeatures(unittest.TestCase):
 
         f = torch.nn.functional
         node = SimpleNamespace(op_type="Conv", input=["x", "w", "b"])
-        w = torch.randn(256, 128, 3, 3, device="cuda") * .01
-        b = torch.randn(256, device="cuda") * .01
+        # Fixed stress input, independent of any preceding graph captures.
+        rng = torch.Generator(device="cuda").manual_seed(17)
+        w = torch.randn(256, 128, 3, 3, device="cuda", generator=rng) * .01
+        b = torch.randn(256, device="cuda", generator=rng) * .01
         run = _operator(node, {"w": w, "b": b})
         for tf32, batch, calls in ((False, 1, 2), (True, 1, 1), (False, 4, 1)):
-            x = torch.randn(batch, 128, 4, 8, device="cuda")
+            x = torch.randn(batch, 128, 4, 8, device="cuda", generator=rng)
             with torch.backends.cudnn.flags(enabled=True, allow_tf32=tf32):
                 expected = f.conv2d(x, w, b, padding=1)
                 with patch.object(f, "conv2d", wraps=f.conv2d) as conv:
                     value = run(x)
                     self.assertEqual(conv.call_count, calls)
-                torch.testing.assert_close(value, expected)
+                if calls == 1:
+                    torch.testing.assert_close(value, expected)
+                    continue
+                # A different channel count can select a different cuDNN
+                # reduction. Check channel ordering exactly and bound both
+                # peak and RMS error against a double-precision convolution.
+                parts = [f.conv2d(x, a, c, padding=1) for a, c in zip(w.chunk(2), b.chunk(2))]
+                torch.testing.assert_close(value, torch.cat(parts, 1), rtol=0, atol=0)
+                ref = f.conv2d(x.double(), w.double(), b.double(), padding=1)
+                for result in (value, expected):
+                    error = result.double() - ref
+                    self.assertLess(error.abs().max().item(), 2e-5)
+                    self.assertLess(error.square().mean().sqrt().item(), 1e-6)
 
     def test_replay_after_another_lane_and_half_hop_crop(self):
         first = self.vec({"audio": self.audio}, feature_frames=8)

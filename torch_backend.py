@@ -350,7 +350,11 @@ def _capture(name, fn, inputs, device, strict):
 
     # Keep the lock until the output is copied or its independent snapshot
     # is queued on this graph's stream. Separate stages may overlap.
-    replay_lock = Lock()
+    if __package__:
+        from .scheduling import ReplayQueue
+    else:
+        from scheduling import ReplayQueue
+    replay_lock = ReplayQueue()
 
     @torch.inference_mode()
     def replay(feed, _weights=fn, *, feature_frames=None, index_frames=None):

@@ -1,4 +1,4 @@
-# Hybrid 1.17.0
+# Hybrid 1.18.0-rc.1
 
 [日本語](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md)
 
@@ -16,7 +16,7 @@ Check out this repository as `hybrid` under a matching Windows x64 Voice Changer
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m unittest discover -s hybrid/tests
-.\.venv\Scripts\python.exe -B hybrid/build.py dist/hybrid-1.17.0
+.\.venv\Scripts\python.exe -B hybrid/build.py dist/hybrid-1.18.0-rc.1
 ```
 
 <a id="torch-cuda"></a>
@@ -203,10 +203,44 @@ OpenVINO GPU 使用分块相位累加时，`pipelineInfo.stages.rvc.phaseTile` �
 
 On OpenVINO GPU, `pipelineInfo.stages.rvc.phaseTile` is 160 when the oscillator uses a tiled scan. A compilation failure triggers a retry on the same device and records the reason in `phaseTileFallback`. Set `VC_HYBRID_PARALLEL_FRONT=0` to compare serial CPU front ends. NPU and ROCm are experimental and unverified on hardware.
 
+### 発話の再開 · 静音唤醒 · Wake-up checks
+
+親リポジトリから 48 kHz モノラル PCM16 の音声で実行します。各例は独立しています。入力はローカルで処理し、録音・再生は行いません。
+
+在主仓库中使用 48 kHz 单声道 PCM16 语音。下面两条命令独立运行，不采集麦克风或播放音频。
+
+Run either example from the parent checkout with a 48 kHz mono PCM16 speech file. Neither command opens a microphone or plays audio.
+
+```powershell
+python -m hybrid.tests.benchmark_stream voice.pth pretrain speech.wav --tier e --lanes 5 --pacing sync --seconds 360
+python -m hybrid.tests.benchmark_wake voice.pth pretrain speech.wav --profile cuda-all-e --index voice.index --block 40
+python -m hybrid.tests.benchmark_wake voice.hybrid.onnx pretrain speech.wav --block 280
+```
+
+| Worker | 日本語 | 简体中文 | English |
+| --- | --- | --- | --- |
+| `VC_HYBRID_IDLE_SKIP=0` | 無音でも全段を実行 | 静音也完整推理 | Run all stages during digital silence |
+| `VC_HYBRID_TRIM_RESIDUALS=0` | 段ごとの短縮を無効化 | 关闭逐层历史裁剪 | Disable progressive trimming on OpenVINO CPU/GPU and ORT CPU |
+| `VC_HYBRID_OCTAVE_GUARD=1` | 原音の周期で孤立したオクターブ差を検査 | 用原声周期检查孤立八度跳变 | Check isolated octave jumps against input periodicity |
+| `VC_HYBRID_ADAPTIVE_INDEX=1` | L2 検索の混合率を距離で調整 | 按 L2 距离降低索引混合率 | Attenuate the L2 index mix on weak matches |
+| `VC_HYBRID_ADAPTIVE_FADE=1` | 周期フェードを試す | 实验性周期淡化 | Try a period-aligned fade inside the selected overlap |
+| `VC_HYBRID_OV_CACHE_DIR` | 専用の絶対パス | 本机私有缓存绝对路径 | Absolute path to a private local cache directory |
+| `VC_HYBRID_OV_CACHE_MB` | 容量の目安、既定 1024 MiB | 缓存容量目标，默认 1024 MiB | Cache budget in MiB, default 1024 |
+
+永続キャッシュは初期設定で無効です。コンパイル済みモデルを含むため、共有先や同期先は使わないでください。削除するときは Worker を終了し、保存先の設定を維持したまま次を実行します。
+
+磁盘缓存默认关闭，包含编译后的模型。请使用私有目录，避开共享与同步文件夹。清理前先停止 Worker，保留缓存路径设置，再执行下方命令。
+
+Disk caching is off by default. Cached data includes compiled models. Avoid shared or synced storage. Stop the Worker and keep the cache path set before clearing it.
+
+```powershell
+python -m hybrid.ov_gpu --clear-cache
+```
+
 ### 別の場所から · 独立检出 · Separate checkout
 
 ```powershell
-python build.py dist/hybrid-1.17.0 --host E:\src\voice-changer
+python build.py dist/hybrid-1.18.0-rc.1 --host E:\src\voice-changer
 ```
 
-`VERSION` → `rvc-hybrid-engine-1.17.0-windows-x64-cpu.zip` + `SHA256SUMS`
+`VERSION` → `rvc-hybrid-engine-1.18.0-rc.1-windows-x64-cpu.zip` + `SHA256SUMS`

@@ -113,6 +113,7 @@ def main():
     parser.add_argument("--block", type=int, choices=[n // 48 for n in BLOCKS], default=200)
     parser.add_argument("--fade-ms", type=int, choices=[n // 48 for n in OVERLAPS], default=85)
     parser.add_argument("--lanes", type=int, choices=range(1, 6), default=1)
+    parser.add_argument("--seconds", type=int, help="Repeat the input for a paced endurance run")
     parser.add_argument("--pacing", choices=("burst", "sync", "staggered"), default="burst")
     parser.add_argument("--index", type=Path)
     parser.add_argument("--residuals", choices=("stock", "grouped", "unfold"),
@@ -131,6 +132,10 @@ def main():
     import torch
     torch.set_num_threads(2)
     audio = packets(args.wav, args.block * 48)
+    if args.seconds is not None:
+        if args.pacing == "burst" or not 1 <= args.seconds <= 3600:
+            parser.error("--seconds requires sync or staggered pacing and 1 to 3600 seconds")
+        audio = audio[np.arange(args.seconds * 1000 // args.block) % len(audio)]
     options = Options(extra=args.extra * 48000, overlap=args.fade_ms * 48,
                       index_rate=.5 if args.index else 0., protect=.3)
     profile = "cuda-all" if args.tier == "a" else "cuda-all-" + args.tier

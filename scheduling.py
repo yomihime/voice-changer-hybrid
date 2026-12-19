@@ -7,6 +7,38 @@ import os
 import threading
 import time
 
+if __package__:
+    from .policy import gpu_ids, parse_mix, ROUTES
+else:
+    from policy import gpu_ids, parse_mix, ROUTES
+
+
+class ReplayQueue:
+    """FIFO ownership of one graph's static buffers. Different graphs may overlap."""
+
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.tickets = deque()
+
+    def __enter__(self):
+        ticket = object()
+        with self.condition:
+            self.tickets.append(ticket)
+            try:
+                while self.tickets[0] is not ticket:
+                    self.condition.wait()
+            except BaseException:
+                self.tickets.remove(ticket)
+                self.condition.notify_all()
+                raise
+        return self
+
+    def __exit__(self, *exc):
+        with self.condition:
+            self.tickets.popleft()
+            if self.tickets:
+                self.condition.notify_all()
+
 
 class PitchQueue:
     """Coalesce only requests already waiting for the same RMVPE graph."""
@@ -149,11 +181,16 @@ class Window:
         self.recent = deque(maxlen=12)
         self.latest = (0., 0.)
         self.due = None
+        self.deadlines = (0, 0, 0)
 
     def record(self, received, started, finished, period):
         self.due = None
         self.latest = (round((finished - started) / period, 4), round(1000 * (started - received), 3))
         self.recent.append((finished, (finished - received) / period))
+        late, run, longest = self.deadlines
+        missed = finished > received + period
+        run = run + 1 if missed else 0
+        self.deadlines = late + missed, run, max(run, longest)
 
     def pressure(self, now):
         due = self.due
@@ -190,20 +227,25 @@ class Scheduler:
         with self.lock:
             self.sensors.close()
 
-    def snapshot(self, lanes, mode, *, switching=False, monitor_cuda=False):
+    def snapshot(self, lanes, mode, *, switching=False, monitor_cuda=False, target=None):
         now = time.perf_counter()
         resources = self.sample(monitor_cuda or mode != "cpu")
-        rows, pressure = [], []
+        rows, pressure = [], {}
         for key, stream in lanes.copy().items():
             if stream.retired:
                 continue
             data = stream.runtime.status
             metrics = data["metrics"]
             rtf, queue = stream.window.latest
+            late, _, longest = stream.window.deadlines
             rows.append(dict(lane=int(key), writer=stream.writer, slot=data["model"]["slot"],
+                             late_blocks=late, longest_late_run=longest,
                              rtf=rtf, queue_ms=queue, blocks=metrics["inferenceCount"],
                              failures=metrics["inferenceFailureCount"]))
-            pressure.append(stream.window.pressure(now))
+            # Admission is per contended resource. A free card must not
+            # dilute an overloaded card's estimate, or inherit its backlog.
+            for resource in self.resources_for(stream.runtime.profile):
+                pressure.setdefault(resource, []).append(stream.window.pressure(now))
         free, vram = resources["memory_free_mib"], resources["vram_free_mib"]
         reason = ""
         # Conservative floors for an additional session, not a promise that
@@ -215,8 +257,21 @@ class Scheduler:
         elif pressure and not switching:
             # Queue time is already included. Estimate one more writer on the
             # same hardware. Threads can overlap the CPU and CUDA stages.
-            cost = 1 if mode in ("cpu", "serial") else .65
             budget = .85 if (resources["cpu_percent"] or 0) >= 95 else .98
-            if max(pressure) * (1 + cost / len(pressure)) >= budget:
-                reason = "shared_overload"
+            targets = self.resources_for(target) if target else None
+            for resource, loads in pressure.items():
+                if targets is not None and resource not in targets:
+                    continue
+                cost = 1 if resource is None or mode == "serial" else .65
+                if max(loads) * (1 + cost / len(loads)) >= budget:
+                    reason = "shared_overload"
         return dict(mode=mode, reason=reason, lanes=rows, **resources)
+
+    @staticmethod
+    def resources_for(profile):
+        mix = parse_mix(profile)
+        devices = mix[0] if mix else ROUTES.get(profile, ())
+        cards = gpu_ids(profile)
+        # Keep non-CUDA stages in the common budget. The Host does not
+        # have reliable per-device occupancy for those providers.
+        return cards + (None,) if not cards or any(d != "CUDA" for d in devices) else cards
