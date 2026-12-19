@@ -38,6 +38,27 @@ class Hip(unittest.TestCase):
         os.environ["VC_HYBRID_ROCM"] = "0"
         self.assertFalse(rocm.use_hip())
 
+    def test_hip_rebinds_sessions_and_rechecks_weight_identity(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        rt = runtime.Runtime(root / "voice.pth", root, "mix-r-r-r-qe")
+        for path in rt.paths.values():
+            path.touch()
+
+        def stage(_, name, path, frames, tier, **kwargs):
+            weights = kwargs.get("previous", object())
+            return SimpleNamespace(front=weights, voice=weights), dict(runtime="pytorch", device="ROCm")
+
+        with patch.object(rocm, "load_stage", side_effect=stage):
+            rt.configure(5760)
+            old = rt._sessions.copy()
+            rt.paths["vec"].write_bytes(b"changed")
+            rt.configure(9600)
+            for name, run in rt._sessions.items():
+                self.assertIsNot(run, old[name])
+                self.assertEqual(run.front is old[name].front, name != "vec")
+            rt.close()
+            self.assertFalse(rt._hip_weights)
+
     def test_opt_in_graph_and_stale_output(self):
         import numpy as np
         fake = Mock()

@@ -24,6 +24,19 @@ class TorchCUDA(unittest.TestCase):
             dict(id=0, name="A"), dict(id=1, name="B")]))
         self.data = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def test_blas_default_is_limited_to_torch_graph_workers(self):
+        from hybrid.hybrid_worker import configure_cuda_workspace
+        for overrides in (dict(VC_HYBRID_ACCEL="off"), dict(VC_HYBRID_VARIANT="cuda-only"),
+                          dict(VC_HYBRID_RUNTIMES="ov,ort")):
+            with patch.dict(os.environ, overrides):
+                configure_cuda_workspace()
+                self.assertNotIn("CUBLAS_WORKSPACE_CONFIG", os.environ)
+        with patch.dict(os.environ, CUBLAS_WORKSPACE_CONFIG=":4096:8"):
+            configure_cuda_workspace()
+            self.assertEqual(os.environ["CUBLAS_WORKSPACE_CONFIG"], ":4096:8")
+        configure_cuda_workspace()
+        self.assertEqual(os.environ["CUBLAS_WORKSPACE_CONFIG"], ":1024:1")
+
     def test_only_explicit_cuda_graph(self):
         self.assertEqual(policy.installed_runtimes(), ("torch",))
         p = policy.Policy("cuda-all")
@@ -78,6 +91,43 @@ class TorchCUDA(unittest.TestCase):
         self.assertNotEqual(identity("cuda-all-d", "f0"), identity("cuda-all-f", "f0"))
         self.assertNotEqual(identity("cuda-all-d", "rvc"), identity("cuda-all-e", "rvc"))
 
+    def test_reuse_front_weights_across_shapes_without_reusing_replay(self):
+        def stage(api, name, path, frames, *args, previous=None, **kwargs):
+            run = Mock()
+            run.front = previous if previous is not None else object()
+            return run, dict(runtime="pytorch", acceleration="graph", inputs={"audio": [1, frames]})
+
+        fake = Mock()
+        fake.load_stage.side_effect = stage
+        self.enterContext(patch("hybrid.torch_backend", fake, create=True))
+        self.enterContext(patch.dict(sys.modules, torch=Mock()))
+        path = self.data / "voice.pth"
+        for file in runtime.model_paths(path, self.data).values():
+            file.write_bytes(b"fixture")
+
+        def make(profile, length, source=None):
+            rt = runtime.Runtime(path, self.data, profile)
+            self.addCleanup(rt.close)
+            if source:
+                rt.reuse_from(source, None)
+            rt.configure(length)
+            return rt
+
+        short, long = sorted(runtime.GRAPH_FRAMES)[-2:]
+        source = make("cuda-all-e", short)
+        other = make("cuda-all-e", long, source)
+        for name in ("vec", "f0"):
+            self.assertIsNot(other._sessions[name], source._sessions[name])
+            self.assertIs(other._sessions[name].front, source._sessions[name].front)
+        weights = source._sessions["vec"].front
+        source.close()
+        other.configure(short)
+        self.assertIs(other._sessions["vec"].front, weights)
+        for profile in ("cuda-all", "mix-g1e-g1a-g1a"):
+            self.assertIsNot(make(profile, long, other)._sessions["vec"].front, weights)
+        other.paths["vec"].write_bytes(b"different file")
+        self.assertIsNot(make("cuda-all-e", long, other)._sessions["vec"].front, weights)
+
     def test_fast_waveform_only_for_same_card_torch_g(self):
         for profile in ("cuda-all-g", "mix-g1e-g1g-g1d", "mix-g1e-g1g-g1d-qg"):
             self.assertTrue(runtime.Runtime("voice.pth", ".", profile).fast_waveform)
@@ -96,13 +146,45 @@ class TorchCUDA(unittest.TestCase):
         quality = pitch("cuda-all-e")
         self.assertEqual(quality, pitch("cuda-all-d"))
         self.assertEqual(quality[:2], ("f", True))
-        self.assertEqual(pitch("cuda-all")[:2], (None, True))
+        self.assertEqual(pitch("cuda-all"), quality)
         self.assertEqual(pitch("cuda-all-f")[:2], ("f", False))
         self.assertNotEqual(quality[2], pitch("cuda-all-f")[2])
         self.assertEqual(pitch("mix-g0e-g0a-g0a")[:2], (None, False))
         with patch.dict(os.environ, VC_HYBRID_TORCH_RMVPE="0"):
             self.assertEqual(pitch("cuda-all-e")[:2], (None, False))
             self.assertNotEqual(quality[2], pitch("cuda-all-e")[2])
+
+    def test_a_waveform_precision_and_graph_identity(self):
+        path = Path(__file__)
+        def route(profile):
+            return runtime.Runtime(path, ".", profile)
+        for profile in ("cuda-all", "mix-g1a-g1a-g1a", "mix-g1a-g1a-g1a-qa"):
+            a = route(profile)
+            self.assertTrue(a.waveform_tf32)
+            self.assertTrue(a.mixed_pitch)
+            self.assertTrue(all(a._torch_strict(s) for s in ("vec", "f0", "rvc")))
+            with patch.dict(os.environ, VC_HYBRID_A_STRICT="1"):
+                strict = route(profile)
+                self.assertFalse(strict.waveform_tf32)
+                self.assertFalse(strict.mixed_pitch)
+                for s in ("vec", "f0", "rvc"):
+                    self.assertEqual(a._key(s, path, 9600) == strict._key(s, path, 9600), s == "vec")
+        for variable in ("VC_HYBRID_A_STRICT", "VC_HYBRID_A_UNFOLD"):
+            with patch.dict(os.environ, {variable: "1"}):
+                self.assertFalse(route("cuda-all").waveform_tf32)
+        for profile in ("mix-g0a-g0a-g0a", "mix-g1a-g0a-g1a", "mix-g1a-g1a-g1a-qe"):
+            rt = route(profile)
+            self.assertFalse(rt.waveform_tf32)
+            self.assertFalse(rt.mixed_pitch)
+        with patch.dict(os.environ, VC_HYBRID_TORCH_RMVPE="0"):
+            self.assertTrue(route("cuda-all").waveform_tf32)
+            self.assertFalse(route("cuda-all").mixed_pitch)
+        with patch.dict(os.environ, VC_HYBRID_DECODER_TF32="0"):
+            self.assertFalse(route("cuda-all").waveform_tf32)
+            self.assertTrue(route("cuda-all").mixed_pitch)
+        with patch.dict(os.environ, VC_HYBRID_VARIANT="ort-only"):
+            self.assertFalse(route("cuda-all").waveform_tf32)
+            self.assertFalse(route("cuda-all").mixed_pitch)
 
     def test_pitch_graph_does_not_change_native_route_readback(self):
         backend = Mock()
@@ -237,7 +319,10 @@ class TorchCUDA(unittest.TestCase):
 
         def stage(api, name, path, frames, *args, **kwargs):
             run, info = compile_graph(None, name, path, frames, "CUDA")
-            return lambda feed: run(feed), dict(info, runtime="pytorch", acceleration="graph")
+            def replay(feed):
+                return run(feed)
+            replay.front = object()
+            return replay, dict(info, runtime="pytorch", acceleration="graph")
 
         # Separate model generations must not share their decoder. Captured
         # front ends may be shared, while audio and pitch histories may not.

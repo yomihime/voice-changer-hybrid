@@ -113,13 +113,29 @@ def main():
     parser.add_argument("--block", type=int, choices=[n // 48 for n in BLOCKS], default=200)
     parser.add_argument("--fade-ms", type=int, choices=[n // 48 for n in OVERLAPS], default=85)
     parser.add_argument("--lanes", type=int, choices=range(1, 6), default=1)
+    parser.add_argument("--seconds", type=int, help="Repeat the input for a paced endurance run")
     parser.add_argument("--pacing", choices=("burst", "sync", "staggered"), default="burst")
     parser.add_argument("--index", type=Path)
+    parser.add_argument("--residuals", choices=("stock", "grouped", "unfold"),
+                        help="Select decoder execution explicitly, overriding environment flags")
     args = parser.parse_args()
+    if args.residuals:
+        if args.residuals == "grouped" and args.tier not in ("d", "f", "g"):
+            parser.error("grouped requires D, F or G")
+        if args.residuals == "unfold" and args.tier != "a":
+            parser.error("unfold requires A")
+        os.environ.update(VC_HYBRID_GROUPED=str(int(args.residuals == "grouped")),
+                          VC_HYBRID_A_UNFOLD=str(int(args.residuals == "unfold")))
     os.environ.update(VC_HYBRID_VARIANT="torch-cuda", VC_HYBRID_ACCEL="graph", VC_HYBRID_POLICY="333")
+    from hybrid.hybrid_worker import configure_cuda_workspace
+    configure_cuda_workspace()
     import torch
     torch.set_num_threads(2)
     audio = packets(args.wav, args.block * 48)
+    if args.seconds is not None:
+        if args.pacing == "burst" or not 1 <= args.seconds <= 3600:
+            parser.error("--seconds requires sync or staggered pacing and 1 to 3600 seconds")
+        audio = audio[np.arange(args.seconds * 1000 // args.block) % len(audio)]
     options = Options(extra=args.extra * 48000, overlap=args.fade_ms * 48,
                       index_rate=.5 if args.index else 0., protect=.3)
     profile = "cuda-all" if args.tier == "a" else "cuda-all-" + args.tier
@@ -135,15 +151,26 @@ def main():
             stack.callback(child.close)
             lanes.append(child)
         measure(lanes, audio[:12], options)
+        startup_reserved = torch.cuda.max_memory_reserved() / 2**20
         torch.cuda.reset_peak_memory_stats()
         result = (measure(lanes, audio, options) if args.pacing == "burst" else
                   measure_paced(lanes, audio, options, args.pacing == "staggered"))
         result["pacing"] = args.pacing
         stages = engine.runtime.info()["stages"]
         f0, rvc = stages["f0"], stages["rvc"]
+        actual = ("grouped" if rvc["groupedResiduals"] else "unfold" if rvc["unfoldResiduals"] else "stock")
+        if args.residuals and actual != args.residuals:
+            raise RuntimeError("Requested residual plan was not active")
         frames = rvc["inputs"]["feats"][1]
         result.update(gpu=torch.cuda.get_device_name(), torch=torch.__version__, profile=profile,
+                      residuals=actual, batch_capacity=f0.get("batchCapacity", 1),
+                      cublas_workspace=os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
+                      startup_peak_reserved_mib=startup_reserved,
+                      reserved_mib=torch.cuda.memory_reserved() / 2**20,
+                      peak_reserved_mib=torch.cuda.max_memory_reserved() / 2**20,
+                      allocated_mib=torch.cuda.memory_allocated() / 2**20,
                       extra_s=args.extra, cold_ms=cold, index_rate=options.index_rate,
+                      waveform_tf32=rvc.get("waveformTF32", False),
                       pitch_precision=f0["graphPrecision"], pitch_strict=f0["disableTF32"],
                       encoder_frames=frames, flow_frames=rvc.get("flowFrames", frames),
                       waveform_frames=rvc.get("waveformFrames", frames),

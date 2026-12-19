@@ -701,6 +701,16 @@ class Runtime:
         self.engine = None
 
 
+def configure_cuda_workspace():
+    # A separate cuBLAS workspace is retained on each stage stream. Set the
+    # default only in the dedicated worker, before CUDA initialization.
+    # Keep the full 1 MiB requested by cuBLASLt in the pinned torch build.
+    if (os.environ.get("VC_HYBRID_ACCEL") == "graph"
+            and "torch" in RUNTIMES.get(os.environ.get("VC_HYBRID_VARIANT"), ())
+            and "torch" in os.environ.get("VC_HYBRID_RUNTIMES", "torch,ort,ov").split(",")):
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":1024:1")
+
+
 def main():
     # Keep the single startup reply separate even from native writes to fd 1.
     reply = os.fdopen(os.dup(1), "w", encoding="ascii")
@@ -710,6 +720,7 @@ def main():
         raise SystemExit("Unsupported Host IPC")
     if sys.platform == "win32":
         join_job(config["job"])
+    configure_cuda_workspace()
 
     import uvicorn
     from functools import partial

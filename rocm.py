@@ -114,7 +114,7 @@ def checked_graph(eager, capture, inputs):
         return eager, type(exc).__name__
 
 
-def load_stage(runtime, name, path, frames, tier, waveform_frames=None):
+def load_stage(runtime, name, path, frames, tier, waveform_frames=None, *, previous=None):
     """Prefer HIP for bundled front ends and PTH. Never retry on a CPU device."""
     level = runtime.PRECISION.get("cuda-all-" + (tier or ""), {}).get(name)
     if use_hip() and (name != "rvc" or Path(path).suffix.lower() == ".pth"):
@@ -122,9 +122,10 @@ def load_stage(runtime, name, path, frames, tier, waveform_frames=None):
             from . import torch_backend
         else:
             import torch_backend
+        options = {"previous": previous} if previous is not None else {}
         if os.environ.get("VC_HYBRID_HIP_GRAPH") == "1":
-            return torch_backend.load_stage(runtime, name, path, frames, level, waveform_frames, graph=True)
-        return torch_backend.load_stage(runtime, name, path, frames, level, waveform_frames)
+            options["graph"] = True
+        return torch_backend.load_stage(runtime, name, path, frames, level, waveform_frames, **options)
     kwargs = dict(acceleration="static", waveform_frames=waveform_frames)
     if level:
         try:

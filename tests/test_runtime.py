@@ -62,6 +62,33 @@ class GraphReuseTests(unittest.TestCase):
         self.assertEqual(self.compile.call_count, 6)
         self.assertEqual([s for s, v in back.info()["stages"].items() if v["reused"]], ["f0"])
 
+    def test_context_change_keeps_only_state_free_matching_shapes(self):
+        def compile_graph(core, name, path, frames, device):
+            return runtime._Request(Mock()), dict(runtime="openvino", device=device, inputs={},
+                                                  stateless=name != "rvc")
+
+        self.compile.side_effect = compile_graph
+        rt = self.make("a", frames=5760)
+        old = rt._sessions.copy()
+        rt.configure(9600, decoder_frames=5760, pitch_frames=5760)
+        self.assertEqual(self.compile.call_count, 5)
+        self.assertIsNot(old["f0"], rt._sessions["f0"])
+        self.assertIs(old["f0"].compiled, rt._sessions["f0"].compiled)
+        for name in ("vec", "rvc"):
+            self.assertIsNot(old[name].compiled, rt._sessions[name].compiled)
+
+    def test_npu_without_policy_rejects_stateful_standby(self):
+        self.ov.Core.return_value.available_devices = ["CPU", "NPU"]
+        with patch.dict("os.environ", {}, clear=True):
+            a, b = (runtime.Runtime(self.root / "a.onnx", self.root, "npu") for _ in range(2))
+            a.configure(5760)
+            b.reuse_from(a, a.decoder())
+            b.configure(5760)
+            self.assertEqual(self.compile.call_count, 6)
+            self.assertFalse(b.can_share)
+            a.close()
+            b.close()
+
 
 class SessionTests(unittest.TestCase):
     def setUp(self):
@@ -135,9 +162,26 @@ class SessionTests(unittest.TestCase):
         core = self.ov.Core()
         core.available_devices = ["CPU", "NPU"]
         core.compile_model.return_value.get_property.return_value = ["CPU"]
-        with patch.object(runtime, "read_model", return_value=(Mock(), {}, 0)):
+        model = Mock()
+        model.get_ordered_ops.return_value = []
+        with patch.object(runtime, "read_model", return_value=(model, {}, 0)):
             with self.assertRaisesRegex(RuntimeError, "OpenVINO reports"):
                 self.make("npu").configure(5760)
+
+    def test_phase_tile_retry_stays_on_npu(self):
+        core = self.ov.Core()
+        compiled = Mock()
+        compiled.get_property.return_value = ["NPU.0"]
+        core.compile_model.side_effect = [RuntimeError("unsupported scan"), compiled]
+        model = Mock()
+        model.get_ordered_ops.return_value = []
+        with patch.object(runtime, "read_model", return_value=(model, {}, 0)) as read, \
+                patch.object(runtime.ov_gpu, "tile_phase", return_value=1) as tile:
+            _, info = runtime._compile_ov(core, "rvc", "model.onnx", 9600, "NPU", False, None)
+        self.assertEqual(read.call_count, 2)
+        tile.assert_called_once()
+        self.assertEqual(info["phaseTileFallback"], "RuntimeError")
+        self.assertEqual([c.args[1] for c in core.compile_model.call_args_list], ["NPU", "NPU"])
 
     def test_cuda_session_must_assign_nodes_to_cuda(self):
         ort = Mock()
@@ -203,6 +247,7 @@ class SessionTests(unittest.TestCase):
         args = ["npu.py", "--model", __file__, "--pretrain", ".", "--stage", "rvc",
                 "--frames", "5760", "--platform", "6010"]
         model = Mock()
+        model.get_ordered_ops.return_value = []
         model.output.return_value.shape = [9600]
         compiled = self.ov.Core().compile_model.return_value
         compiled.export_model.return_value = io.BytesIO(b"example")

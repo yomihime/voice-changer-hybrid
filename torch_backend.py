@@ -4,6 +4,7 @@ from functools import lru_cache
 import math
 import os
 from threading import Lock
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -56,7 +57,102 @@ def _flow_history(flow):
     return radius
 
 
-def _decoder(path, device, level, tail, previous=None, *, cuda_graph=False, strict=False):
+class _Voice(NamedTuple):
+    key: tuple
+    net: torch.nn.Module
+    metadata: dict
+    grouped_stage: object = None
+
+
+def _standard_residuals(decoder):
+    from inspect import signature
+    from model_converter.rvc.models import GeneratorNSF
+    from model_converter.rvc.modules import ResBlock1
+
+    if (type(decoder) is not GeneratorNSF or "residual_stage" not in signature(decoder.synthesize).parameters
+            or decoder.num_kernels != 3 or decoder.num_upsamples != 4 or len(decoder.resblocks) != 12):
+        return False
+    # Pad equally on both sides, preserving the center tap at each dilation.
+    # Reject unrecognized topologies before allocating any extra GPU weights.
+    for i, block in enumerate(decoder.resblocks):
+        if type(block) is not ResBlock1 or len(block.convs1) != 3 or len(block.convs2) != 3:
+            return False
+        kernel = (3, 7, 11)[i % 3]
+        channels = decoder.ups[i // 3].out_channels
+        for conv, dilation in zip((*block.convs1, *block.convs2), (1, 3, 5, 1, 1, 1)):
+            if (type(conv) is not torch.nn.Conv1d or conv.kernel_size != (kernel,)
+                    or conv.dilation != (dilation,) or conv.padding != (dilation * (kernel // 2),)
+                    or conv.stride != (1,) or conv.groups != 1 or conv.padding_mode != "zeros"
+                    or conv.in_channels != channels or conv.out_channels != channels or conv.bias is None):
+                return False
+    return True
+
+
+def _unfold_residuals(decoder):
+    """Strict FP32: retain each kernel width and use a single im2col buffer per op."""
+    from model_converter.rvc.models import LRELU_SLOPE
+
+    if not _standard_residuals(decoder):
+        return None
+
+    def conv(x, layer):
+        columns = F.unfold(x.unsqueeze(2), (1, layer.kernel_size[0]),
+                           dilation=(1, layer.dilation[0]), padding=(0, layer.padding[0]))
+        # CUDA decoder graphs always have a single lane per replay.
+        return torch.addmm(layer.bias[:, None], layer.weight.flatten(1), columns[0])[None]
+
+    def stage(i, x):
+        shared = F.leaky_relu(x, LRELU_SLOPE)
+        values = []
+        for block in decoder.resblocks[i * 3:i * 3 + 3]:
+            z = x
+            for j, (a, b) in enumerate(zip(block.convs1, block.convs2)):
+                h = conv(shared if not j else F.leaky_relu(z, LRELU_SLOPE), a)
+                z = z + conv(F.leaky_relu(h, LRELU_SLOPE), b)
+            values.append(z)
+        return (values[0] + values[1] + values[2]) / 3
+    return stage
+
+
+def _grouped_residuals(decoder):
+    """Prepare the standard RVC v2 NSF residual banks once for FP16 graph replay."""
+    from model_converter.rvc.models import LRELU_SLOPE
+
+    if not _standard_residuals(decoder):
+        return None
+
+    def pack(convs, groups):
+        weights = []
+        for conv in convs:
+            pad = (11 - conv.kernel_size[0]) // 2
+            weights.append(F.pad(conv.weight.detach(), (pad, pad)))
+        weight = torch.cat(weights).half().unsqueeze(2).contiguous(memory_format=torch.channels_last)
+        bias = torch.cat([c.bias.detach() for c in convs]).half()
+        dilation = convs[0].dilation[0]
+        return lambda x: F.conv2d(x, weight, bias, padding=(0, dilation * 5),
+                                  dilation=(1, dilation), groups=groups)
+
+    # The first convolution reads a common input. Subsequent convolutions
+    # operate on three independent channel groups. Keep the packed tensors
+    # reachable through the graph's callable for the entire replay lifetime.
+    banks = []
+    for i in range(0, 12, 3):
+        blocks = decoder.resblocks[i:i + 3]
+        banks.append([(pack([b.convs1[j] for b in blocks], 1 if j == 0 else 3),
+                       pack([b.convs2[j] for b in blocks], 3)) for j in range(3)])
+
+    def stage(i, x):
+        x = x.unsqueeze(2).contiguous(memory_format=torch.channels_last)
+        for j, (first, second) in enumerate(banks[i]):
+            update = second(F.leaky_relu(first(F.leaky_relu(x, LRELU_SLOPE)), LRELU_SLOPE))
+            x = update + (torch.cat((x, x, x), dim=1) if j == 0 else x)
+        a, b, c = x.squeeze(2).chunk(3, dim=1)
+        return (a + b + c) / 3
+    return stage
+
+
+def _decoder(path, device, level, tail, previous=None, *, cuda_graph=False, strict=False,
+             grouped=False, unfold=False, waveform_tf32=False):
     # The standalone diagnostic also needs the packaged converter search path.
     import sys
     server = str(Path(__file__).resolve().parents[1] / "server")
@@ -67,20 +163,32 @@ def _decoder(path, device, level, tail, previous=None, *, cuda_graph=False, stri
 
     stat = path.stat()
     key = (path.resolve(), stat.st_ino, stat.st_size, stat.st_mtime_ns, device, cuda_graph)
-    reuse = previous is not None and previous[0] == key
+    reuse = previous is not None and previous.key == key
     if reuse:
-        _, net, meta = previous
+        net, meta = previous.net, previous.metadata
     else:
         cpt, meta = load_checkpoint(path)
         if meta["embChannels"] != 768 or cpt["config"][2] != 192:
             raise ValueError("Expected an RVC v2 decoder with 192 latent channels")
         net = inference_model(cpt, False, meta, device=device)
-        if cuda_graph:
+        if cuda_graph or torch.version.hip:
             for layer in net.enc_p.encoder.attn_layers:
                 layer.compact_relative = True
-    history = _flow_history(net.flow) if cuda_graph and strict and tail and meta["f0"] else None
+    local_flow = (cuda_graph and strict) or bool(torch.version.hip)
+    history = _flow_history(net.flow) if local_flow and tail and meta["f0"] else None
     flow_frames = tail + history if history is not None else None
+    # Share only immutable weights from a matching live graph. Distinct input
+    # lengths still get independent graph buffers and no global GPU cache.
+    bank = None
+    reused_bank = False
+    if grouped and cuda_graph and level == "d" and meta["f0"]:
+        reused_bank = reuse and previous.grouped_stage is not None
+        bank = previous.grouped_stage if reused_bank else _grouped_residuals(net.dec)
+    residuals = (_unfold_residuals(net.dec) if unfold and cuda_graph and strict and not level and meta["f0"]
+                 else bank)
     hop = meta["samplingRate"] // 100
+    waveform_tf32 = bool(waveform_tf32 and cuda_graph and strict and not level
+                         and meta["f0"] and residuals is None)
     ports = {"feats", "p_len", "sid"}
     if meta["f0"]:
         ports.update(("pitch", "pitchf", "noise", "excitation", "phase"))
@@ -104,9 +212,26 @@ def _decoder(path, device, level, tail, previous=None, *, cuda_graph=False, stri
             if pitchf is None:
                 out = net.dec(latent, g=g)
             else:
-                out = net.dec.synthesize(latent, source[:, :, -tail*hop:] if tail else source, g)
+                wave = source[:, :, -tail*hop:] if tail else source
+                if waveform_tf32:
+                    # Only executed during warm-up and capture under _capture_lock.
+                    # Matrix products, the encoder, flow and oscillator stay strict.
+                    saved = torch.backends.cudnn.allow_tf32
+                    try:
+                        torch.backends.cudnn.allow_tf32 = True
+                        out = net.dec.synthesize(latent, wave, g)
+                    finally:
+                        torch.backends.cudnn.allow_tf32 = saved
+                elif residuals is None:
+                    out = net.dec.synthesize(latent, wave, g)
+                else:
+                    out = net.dec.synthesize(latent, wave, g, residual_stage=residuals)
         return out[0, 0].clamp(-1, 1)
-    run.voice = (key, net, meta)
+    run.waveform_tf32 = waveform_tf32
+    run.grouped = bank is not None
+    run.unfold = residuals is not None and bank is None
+    run.reused_bank = reused_bank
+    run.voice = _Voice(key, net, meta, bank)
     run.reused_weights = reuse
     run.flow_frames = flow_frames
     # The checked HIP replay is compared with the full eager input as well.
@@ -225,7 +350,11 @@ def _capture(name, fn, inputs, device, strict):
 
     # Keep the lock until the output is copied or its independent snapshot
     # is queued on this graph's stream. Separate stages may overlap.
-    replay_lock = Lock()
+    if __package__:
+        from .scheduling import ReplayQueue
+    else:
+        from scheduling import ReplayQueue
+    replay_lock = ReplayQueue()
 
     @torch.inference_mode()
     def replay(feed, _weights=fn, *, feature_frames=None, index_frames=None):
@@ -269,7 +398,8 @@ def _capture(name, fn, inputs, device, strict):
 
 
 def load_stage(runtime, name, path, frames, level, waveform_frames=None, *, backend="ROCm",
-               device_id=0, graph=False, strict=False, previous=None):
+               device_id=0, graph=False, strict=False, previous=None, grouped=False, unfold=False,
+               waveform_tf32=False):
     # Keep NVIDIA comparisons explicit. Never label a CUDA build or a CPU as HIP.
     if (backend not in ("ROCm", "CUDA") or bool(torch.version.hip) != (backend == "ROCm")
             or not torch.cuda.is_available()):
@@ -280,13 +410,14 @@ def load_stage(runtime, name, path, frames, level, waveform_frames=None, *, back
         if path.suffix.lower() != ".pth":
             raise ValueError("PyTorch requires the original RVC v2 PTH")
         fn, ports = _decoder(path, device, level, waveform_frames, previous,
-                             cuda_graph=graph and backend == "CUDA", strict=strict)
+                             cuda_graph=graph and backend == "CUDA", strict=strict, grouped=grouped,
+                             unfold=unfold, waveform_tf32=waveform_tf32)
     else:
         if __package__:
             from . import torch_front
         else:
             import torch_front
-        fn = torch_front.load(name, path, device, level)
+        fn = previous if previous is not None else torch_front.load(name, path, device, level)
         ports = {"audio"} if name == "vec" else {"waveform", "threshold"}
 
     @torch.inference_mode()
@@ -324,12 +455,30 @@ def load_stage(runtime, name, path, frames, level, waveform_frames=None, *, back
             else:
                 run = PitchQueue(run, batch)
                 info["batchCapacity"] = PitchQueue.width
-        if name == "rvc":
+        if name != "rvc":
+            run.front = fn
+            info["reusedWeights"] = previous is not None
+        else:
+            info["waveformTF32"] = fn.waveform_tf32
+            info["groupedResiduals"] = fn.grouped
+            info["reusedGroupedWeights"] = fn.reused_bank
+            info["unfoldResiduals"] = fn.unfold
             run.voice = fn.voice
             info["reusedWeights"] = fn.reused_weights
             if fn.flow_frames and fn.flow_frames < info["inputs"]["feats"][1]:
                 info["flowFrames"] = fn.flow_frames
         # A shared decoder must consume all temporal inputs from its lane.
-        info.update(acceleration="graph", disableTF32=strict,
+        info.update(acceleration="graph", disableTF32=strict and not info.get("waveformTF32", False),
                     stateless=name != "rvc" or {"noise", "phase", "excitation"} <= ports)
+    if backend == "ROCm":
+        # Checked HIP graphs and eager execution use the same immutable
+        # parameters, but never share input buffers or captured replays.
+        if name != "rvc":
+            run.front = fn
+            info["reusedWeights"] = previous is not None
+        else:
+            run.voice = fn.voice
+            info["reusedWeights"] = fn.reused_weights
+            if fn.flow_frames and fn.flow_frames < info["inputs"]["feats"][1]:
+                info["flowFrames"] = fn.flow_frames
     return run, info

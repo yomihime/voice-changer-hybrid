@@ -1,6 +1,7 @@
 """Device-independent, single-owner RVC v2 streaming engine."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
@@ -34,6 +35,40 @@ class Options:
                 and 0 <= self.rms_mix <= 1 and type(self.extra) is int and type(self.overlap) is int
                 and self.extra in CONTEXTS and self.overlap in OVERLAPS):
             raise ValueError("Invalid RVC options")
+
+
+def _correct_octaves(hz, audio):
+    """Check isolated octave jumps against the observed 16 kHz period."""
+    f = hz.reshape(-1)
+    if f.size < 5 or audio.size != (f.size - 1) * 160:
+        return hz, 0
+    left, mid, right = f[1:-3], f[2:-2], f[3:-1]
+    target = (left + right) * .5
+    steady = ((target >= 55) & (target <= 1000) & (mid >= 40)
+              & (abs(left - right) < .035 * target)
+              & (abs(f[:-4] - left) < .035 * target)
+              & (abs(f[4:] - right) < .035 * target))
+    octave = np.minimum(abs(2 * mid - target), abs(.5 * mid - target)) < .04 * target
+    result, count = hz, 0
+    for j in np.flatnonzero(steady & octave):
+        center = (j + 2) * 160
+        x = audio[center - 320:center + 320]
+        x = x - x.mean()
+        if x @ x < 1e-6:
+            continue
+
+        def correlation(freq):
+            lag = round(16000 / float(freq))
+            a, b = x[:-lag], x[lag:]
+            return (a @ b) / max(1e-12, np.sqrt((a @ a) * (b @ b)))
+
+        score = correlation(target[j])
+        if score > .8 and score > correlation(mid[j]) + .12:
+            if not count:
+                result = hz.copy()
+            result.reshape(-1)[j + 2] = target[j]
+            count += 1
+    return result, count
 
 
 class _Indexes:
@@ -84,10 +119,17 @@ class Engine:
         self._pitch_input = True
         self._window = None
         self._worker = None
+        self.idle_skip = os.environ.get("VC_HYBRID_IDLE_SKIP", "1") != "0"
+        self.adaptive_fade = os.environ.get("VC_HYBRID_ADAPTIVE_FADE") == "1"
+        self.octave_guard = os.environ.get("VC_HYBRID_OCTAVE_GUARD") == "1"
+        self.adaptive_index = os.environ.get("VC_HYBRID_ADAPTIVE_INDEX") == "1"
+        self._can_rest = False
+        self._silent_pitch = None
 
     def reset(self):
         self.timeline = None
         self.last = {}
+        self._silent_pitch = None
 
     def close(self):
         if not self.closed:
@@ -123,6 +165,11 @@ class Engine:
         child._window = self._window
         child._external = self._external
         child._pitch_input = self._pitch_input
+        child._can_rest = self._can_rest and child.runtime.can_share
+        child.idle_skip = self.idle_skip
+        child.adaptive_fade = self.adaptive_fade
+        child.octave_guard = self.octave_guard
+        child.adaptive_index = self.adaptive_index
         if vec or not child.runtime.info()["stages"]["rvc"]["reused"]:
             try:
                 child.warmup(self._window.block, Options(extra=self._window.extra, overlap=self._window.overlap))
@@ -147,12 +194,27 @@ class Engine:
             raise ValueError("An index is required for index mixing")
         if self._index is None:
             self._index = self._indexes.load(self.index_path)
-        _, ids = self._index.search(np.ascontiguousarray(units), 1)
-        if (ids < 0).any():
+        # Inverse-distance weights only apply to FAISS METRIC_L2.
+        adaptive = self.adaptive_index and getattr(self._index, "metric_type", None) == 1
+        dist, ids = self._index.search(np.ascontiguousarray(units), 4 if adaptive else 1)
+        if (ids[:, 0] < 0).any():
             raise ValueError("No matching RVC index entry")
         batch = getattr(self._index, "reconstruct_batch", None)
-        return (batch(ids[:, 0]) if batch is not None else
-                np.stack([self._index.reconstruct(int(i)) for i in ids[:, 0]]))
+        rows = np.where(ids < 0, ids[:, :1], ids).ravel() if adaptive else ids[:, 0]
+        vectors = (batch(rows) if batch is not None else
+                   np.stack([self._index.reconstruct(int(i)) for i in rows]))
+        if not adaptive:
+            return vectors
+        # Sparse IVF lists can return fewer than k matches. Bound the
+        # contribution of distant matches, then apply normal F0 protection.
+        d = np.maximum(dist, 1e-8)
+        weights = np.square(d[:, :1] / d)
+        weights[ids < 0] = 0
+        weights /= weights.sum(axis=1, keepdims=True)
+        mixed = np.einsum("ij,ijk->ik", weights, vectors.reshape(*ids.shape, -1))
+        energy = np.einsum("ij,ij->i", units, units)[:, None]
+        confidence = np.clip(1 - dist[:, :1] / np.maximum(energy, 1e-8), 0, 1)
+        return units + confidence * (mixed - units)
 
     @staticmethod
     def _expand(units, nearest, pitch, options):
@@ -200,24 +262,33 @@ class Engine:
                 "threshold": np.array([options.rmvpe_threshold], np.float32)}
         bridge = getattr(self.runtime, "gpu_pitch", None)
         # Unprotected FAISS mixing does not need a CPU copy of the F0 mask.
-        need_mask = options.index_rate and options.protect < .5
+        need_mask = self.octave_guard or (options.index_rate and options.protect < .5)
         resident = bridge(feed, win, options.pitch, state) if bridge and not need_mask else None
         if resident is None and state.device_pitch is not None:
             state.device_pitch.sync_history(state.pitch, upload=False)
             state.device_pitch = None
-        hz = None if resident is not None else state.update_pitch(self._run("f0", feed), options.pitch)
+        hz = None
+        if resident is None:
+            raw = self._run("f0", feed)
+            if self.octave_guard:
+                raw, self._corrections = _correct_octaves(raw, feed["waveform"][0])
+            hz = state.update_pitch(raw, options.pitch)
         return hz, resident, perf_counter() - start
 
     def _convert(self, pcm, win, options):
         start = perf_counter()
+        self._corrections = 0
         lengths = win.graph_frames, win.decoder_graph_frames, win.pitch_graph_frames, win.waveform
         if lengths != self._frames:
             self.reset()
             self._frames = None
             self.runtime.configure(*lengths)
-            inputs = self.runtime.info()["stages"]["rvc"]["inputs"]
+            stages = self.runtime.info()["stages"]
+            inputs = stages["rvc"]["inputs"]
             self._external = "noise" in inputs
             self._pitch_input = "pitch" in inputs or "feats" not in inputs
+            self._can_rest = ({"noise", "phase", "excitation", "pitch"} <= set(inputs)
+                              and all(stages.get(k, {}).get("stateless") is True for k in ("vec", "f0", "rvc")))
             self._frames = lengths
         if win != self._window:
             self.reset()
@@ -227,6 +298,15 @@ class Engine:
         state = self.timeline
         state.push(pcm)
         generated = getattr(self.runtime, "waveform_frames", None) or win.decoded
+        # This is exactly the mask used to silence the decoder below. Never
+        # classify a breath, an unvoiced consonant or even one PCM bit as idle.
+        silent = not (pcm.any() or state.raw[:-len(pcm)].any())
+        # Always bind and exercise a fresh route once, including a new lane
+        # or a shape change, even if its first packet is digital silence.
+        if (silent and state.position > win.block and self.idle_skip and self._can_rest and not state.audio.any()
+                and (not options.index_rate or self._index is not None)):
+            return self._idle(state, win, options, generated, start)
+        self._silent_pitch = None
         prep = perf_counter()
         # The two front ends read the same immutable audio slice. Each lane
         # drains its own future even on failure before resetting the timeline.
@@ -258,9 +338,7 @@ class Engine:
             prepare_noise = self._external and future is not None
             if prepare_noise:
                 state.advance_noise()
-            # The dry level and silence check need no decoder output. Run
-            # them while the GPU is busy without advancing another packet.
-            silent = not (pcm.any() or state.raw[:-len(pcm)].any())
+            # Prepare the dry level while the GPU is busy.
             level = (state.prepare_level(generated) if future is not None
                      and options.volume_mode == "rms" and options.rms_mix != 1 else None)
         except BaseException:
@@ -293,22 +371,53 @@ class Engine:
         inferred = perf_counter()
         if silent:
             decoded = np.zeros_like(decoded)
-        wet = state.join(decoder_pcm(decoded, generated), options.rms_mix, options.volume_mode, source=level)
+        elapsed = dict(prepare=prep - start, features=encoded - prep, pitch=pitch_time,
+                       front=pitched - prep, index=searched - encoded if options.index_rate else 0.,
+                       condition=ready - pitched, decode=inferred - ready)
+        return self._finish(options, decoder_pcm(decoded, generated), start, inferred, elapsed,
+                            hz, gpu_pitch, level=level, parallel=parallel, resident=resident,
+                            tail=tail, packed=packed)
+
+    def _idle(self, state, win, options, generated, start):
+        # Continue running pitch until zero input has produced an all-zero
+        # history. A device-owned pitch ring must still advance on its device.
+        prep = perf_counter()
+        if (self._silent_pitch == options.rmvpe_threshold and state.device_pitch is None
+                and not state.pitch.any()):
+            hz, gpu_pitch, elapsed = state.pitch[:win.decoded], None, 0.
+            idle = "sleep"
+        else:
+            hz, gpu_pitch, elapsed = self._analyze_pitch(state, win, options)
+            self._silent_pitch = (options.rmvpe_threshold if gpu_pitch is None and not state.pitch.any()
+                                  else None)
+            idle = "pitch"
+        pitched = perf_counter()
+        # Advance seeded noise, excitation and the oscillator on every packet.
+        # Pass pending tails through the regular mixer even if block < fade.
+        state.sources(hz, gpu_pitch.phase_sums if gpu_pitch is not None else None)
+        ready = perf_counter()
+        timings = dict(prepare=prep - start, features=0., pitch=elapsed, front=pitched - prep,
+                       index=0., condition=ready - pitched, decode=0.)
+        return self._finish(options, np.zeros(generated * 480, np.float32), start, ready, timings,
+                            hz, gpu_pitch, idle=idle)
+
+    def _finish(self, options, decoded, start, inferred, timings, hz, gpu_pitch, *, level=None,
+                parallel=False, resident=None, tail=None, packed=None, idle="active"):
+        state, win = self.timeline, self._window
+        wet = state.join(decoded, options.rms_mix, options.volume_mode, source=level, adaptive=self.adaptive_fade)
         if not np.isfinite(wet).all():
             raise ValueError("Invalid output")
         pcm_out = np.clip(np.rint(wet * 32768.), -32768, 32767).astype(np.int16)
         end = perf_counter()
-        timings = {
-            "prepare": prep - start, "features": encoded - prep, "pitch": pitch_time, "front": pitched - prep,
-            "index": searched - encoded if options.index_rate else 0.,
-            "condition": ready - pitched, "decode": inferred - ready, "output": end - inferred,
-            "total": end - start,
-        }
+        timings.update(output=end - inferred, total=end - start)
         self.last = {
+            "activity": idle,
+            "octaveCorrectionsInWindow": self._corrections,
             "endSample": state.position, "historyFrames": state.pitch.size,
             "decodedFrames": win.decoded, "decoderHistoryMs": (win.decoded - win.hop) * 10,
-            "waveformFrames": generated,
+            "waveformFrames": decoded.size // 480,
             "solaOffset": state.offset, "wsola": state.wsola, "overlapSamples": win.overlap,
+            "fadeSamples": state.fade_samples,
             "gpuFeatures": resident is not None,
             "indexDownloadBytes": tail.nbytes if tail is not None else None,
             "indexUploadBytes": packed.nbytes if packed is not None else None,

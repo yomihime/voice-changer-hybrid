@@ -1,5 +1,7 @@
 """Provider and ordinal isolation, without requiring a display driver."""
 import os
+from pathlib import Path
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -15,6 +17,33 @@ class OpenVinoRoutes(unittest.TestCase):
         }, clear=True))
         self.modules = self.enterContext(patch.object(policy, "installed_runtimes", return_value=("openvino",)))
         self.base = SimpleNamespace(engine=object(), profile="cpu", precision_supported=False, routes={})
+
+    def test_persistent_cache_is_private_optional_and_shape_specific(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        core = Mock()
+        core.compile_model.return_value.get_property.return_value = True
+        self.assertIsNone(ov_gpu.disk_cache())
+        os.environ["VC_HYBRID_OV_CACHE_DIR"] = "relative"
+        self.assertIsNone(ov_gpu.disk_cache())
+        os.environ["VC_HYBRID_OV_CACHE_DIR"] = str(root)
+        for frames in (9600, 5760, 9600):
+            opts = {"PERFORMANCE_HINT": "LATENCY"}
+            _, hit = ov_gpu.compile_cached(core, None, "GPU.0", opts, ("vec", frames), "dev")
+            self.assertTrue(hit)
+            self.assertNotIn("CACHE_DIR", opts)
+        first, other, last = [Path(c.args[2]["CACHE_DIR"]) for c in core.compile_model.call_args_list]
+        self.assertEqual(first, last)
+        self.assertNotEqual(other, last)
+        for folder in (first, other):
+            (folder / "123.blob").write_bytes(b"abc")
+            (folder / "other.bin").write_bytes(b"data")
+        ov_gpu.prune(ov_gpu.disk_cache(), 3, keep=last)
+        self.assertTrue((last / "123.blob").exists())
+        self.assertFalse((other / "123.blob").exists())
+        self.assertTrue((other / "other.bin").exists())
+        core.compile_model.side_effect = [RuntimeError("cache unavailable"), "ok"]
+        self.assertEqual(ov_gpu.compile_cached(core, None, "GPU.0", {}, ("vec",), "dev"), ("ok", None))
+        core.compile_model.assert_called_with(None, "GPU.0", {})
 
     def test_gpu_binary_is_private_and_replaced_per_stage(self):
         import io

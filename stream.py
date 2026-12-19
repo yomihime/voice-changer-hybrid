@@ -170,6 +170,40 @@ def _similarity(x, y):
     return np.dot(x, y) / max(1e-14, np.sqrt(np.dot(x, x) * np.dot(y, y)))
 
 
+def _period_fade(tail, head):
+    """Select whole periods only inside a stable vowel, after SOLA alignment."""
+    n = len(tail)
+    if n < 4 * HOP or _similarity(tail, head) < .8:
+        return None
+    # Protect a quiet attack or release anywhere in the overlap. In particular
+    # an initial consonant must not be mistaken for a stable pitch.
+    for signal in (tail, head):
+        power = np.mean(signal.reshape(8, -1) ** 2, axis=1)
+        if power.min() < 1e-5 or power.max() > 6 * power.min():
+            return None
+    # Estimate the period on the actual generated waveform. The shortest
+    # confident local peak avoids choosing multiples of the fundamental.
+    center = n // 2
+    x = tail[center - 2 * HOP:center + 2 * HOP]
+    grain = x[:2 * HOP]
+    corr = np.correlate(x, grain, mode="valid")
+    energy = np.concatenate(([0.], np.cumsum(x * x, dtype=np.float64)))
+    corr /= np.sqrt(np.maximum(1e-18, np.dot(grain, grain) * (energy[len(grain):] - energy[:-len(grain)])))
+    peaks = np.flatnonzero((corr[1:-1] >= .8) & (corr[1:-1] > corr[:-2]) & (corr[1:-1] >= corr[2:])) + 1
+    periods = peaks[(peaks >= 80) & (peaks <= 600)]
+    if not len(periods):
+        return None
+    period = int(periods[0])
+    if _similarity(head[:-period], head[period:]) < .75:
+        return None
+    width = ((2 * HOP + period - 1) // period) * period
+    start = (n - width) // 2
+    fade = np.zeros(n, dtype=np.float32)
+    fade[start:start + width] = np.sin(np.linspace(0, pi / 2, width, dtype=np.float32)) ** 2
+    fade[start + width:] = 1
+    return fade, width
+
+
 def _repair_overlap(tail, search, offset):
     """Return a local WSOLA correction or None. Never move the next packet."""
     size = len(tail)
@@ -227,6 +261,7 @@ class Timeline:
         self.tail = None
         self.offset = 0
         self.wsola = False
+        self.fade_samples = window.overlap
         self.rng = np.random.default_rng(seed)
         self.noise = None
         self.excitation = None
@@ -298,7 +333,7 @@ class Timeline:
     def prepare_level(self, frames):
         return _envelope(self.reference(frames * HOP))
 
-    def join(self, decoded, mix, mode="rms", *, source=None):
+    def join(self, decoded, mix, mode="rms", *, source=None, adaptive=False):
         n = self.window.block
         if decoded.size not in (self.window.decoded * HOP, self.window.waveform * HOP):
             raise ValueError("Expected a 48 kHz RVC v2 window")
@@ -339,6 +374,7 @@ class Timeline:
         # only n samples. The pending prefix already contains any older fades.
         block = candidate[offset:offset+n+overlap].copy()
         self.wsola = False
+        self.fade_samples = overlap
         if self.tail is None:
             block[:overlap] *= self.fade
         else:
@@ -346,7 +382,17 @@ class Timeline:
             if repaired is not None:
                 block[:overlap] = repaired
                 self.wsola = True
-            block[:overlap] = self.tail * (1 - self.fade) + block[:overlap] * self.fade
+            mixed = self.tail * (1 - self.fade) + block[:overlap] * self.fade
+            if adaptive and not self.wsola:
+                proposal = _period_fade(self.tail, block[:overlap])
+                if proposal:
+                    fade, width = proposal
+                    trial = self.tail * (1 - fade) + block[:overlap] * fade
+                    # Enforce both limits in actual PCM16 units before clipping.
+                    a, b = (np.rint(x * 32768.) for x in (trial, mixed))
+                    if np.max(abs(a)) <= np.max(abs(b)) and np.max(abs(np.diff(a))) <= np.max(abs(np.diff(b))):
+                        mixed, self.fade_samples = trial, width
+            block[:overlap] = mixed
         self.tail = block[n:]
         self.offset = offset
         return block[:n]

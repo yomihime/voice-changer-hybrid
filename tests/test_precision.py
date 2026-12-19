@@ -80,12 +80,14 @@ class PrecisionTest(unittest.TestCase):
                        node("Conv", [latent, "one"], ["x0"], name="/dec/conv_pre/Conv", kernel_shape=[1])])
         for i, (stride, down) in enumerate(zip((12, 10, 2, 2), (40, 4, 2, 1))):
             name = f"weight{i}"
+            up = "/dec/Slice" + (f"_{i}" if i else "") + "_output_0"
+            noise = f"/dec/noise_convs.{i}/Conv_output_0"
             g.initializer.append(numpy_helper.from_array(np.ones((1, 1, stride), np.float32), name))
             g.node.extend([
-                node("ConvTranspose", [f"x{i}", name], [f"u{i}"], strides=[stride], kernel_shape=[stride]),
-                node("Conv", [excitation, "one"], [f"e{i}"], name=f"/dec/noise_convs.{i}/Conv",
+                node("ConvTranspose", [f"x{i}", name], [up], strides=[stride], kernel_shape=[stride]),
+                node("Conv", [excitation, "one"], [noise], name=f"/dec/noise_convs.{i}/Conv",
                      strides=[down], kernel_shape=[1]),
-                node("Add", [f"u{i}", f"e{i}"], [f"x{i+1}"])])
+                node("Add", [up, noise], [f"x{i+1}"], name=f"/dec/Add_{1 + i * 3}")])
         g.node.extend([node("Gather", ["x4", "axis"], ["row"]), node("Gather", ["row", "axis"], ["audio"])])
         rng = np.random.default_rng(130)
         inputs = {p.name: rng.standard_normal([d.dim_value for d in p.type.tensor_type.shape.dim],
@@ -97,6 +99,15 @@ class PrecisionTest(unittest.TestCase):
 
         full = m.SerializeToString()
         np.testing.assert_allclose(run(waveform_tail(full, 60)), run(full)[-28800:], atol=1e-6)
+        for frames in (44, 60, 80):
+            cropped = run(waveform_tail(full, frames, crop_stages=True))
+            self.assertEqual(len(cropped), frames * 480)
+            self.assertFalse(cropped[:22 * 480].any())
+            keep = (frames - 22) * 480
+            np.testing.assert_allclose(cropped[-keep:], run(full)[-keep:], atol=1e-6)
+        next(n for n in g.node if n.name == "/dec/Add_10").name = "unknown"
+        original = m.SerializeToString()
+        self.assertEqual(waveform_tail(original, 60, crop_stages=True), waveform_tail(original, 60))
         with self.assertRaises(ValueError):
             waveform_tail(full, 20)
         next(n for n in g.node if n.name == "/dec/conv_pre/Conv").name = "other"

@@ -13,9 +13,9 @@ import sys
 import time
 
 if __package__:
-    from .runtime import OUTPUTS, model_paths, read_model, tier_shape, _tail_graph
+    from .runtime import OUTPUTS, model_paths, read_model, tier_shape, _tail_graph, ov_gpu
 else:
-    from runtime import OUTPUTS, model_paths, read_model, tier_shape, _tail_graph
+    from runtime import OUTPUTS, model_paths, read_model, tier_shape, _tail_graph, ov_gpu
 
 
 def main():
@@ -47,6 +47,8 @@ def main():
             result.update(tier=args.tier, graphFrames=frames, waveformFrames=tail)
         source = _tail_graph(path, frames, tail) if tail else path
         model, inputs, rewrites = read_model(core, args.stage, source, frames)
+        if args.stage == "rvc":
+            rewrites += ov_gpu.tile_phase(model, ov)
         result.update(inputs=inputs, output=list(model.output().shape), rewrites=rewrites, step="compile")
         start = time.perf_counter()
         compiled = core.compile_model(model, "NPU", config)

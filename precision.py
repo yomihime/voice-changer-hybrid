@@ -85,8 +85,155 @@ def _sample_scan(graph, node, scope):
     return False
 
 
-def waveform_tail(data: bytes, frames: int) -> bytes:
-    """Shorten only the local HiFi-GAN convolutions, after the full oscillator and flow."""
+def _flow_tail(graph, frames, total):
+    """Limit the local RVC coupling network, keeping the entire encoder and phase."""
+    latent, mask = "/Mul_2_output_0", "/enc_p/Cast_1_output_0"
+    outputs = {key: n for n in graph.node for key in n.output}
+    flow = [n for n in graph.node if n.name.startswith("/flow/")]
+    end = outputs.get("/Mul_3_output_0")
+    if (not flow or end is None or end.op_type != "Mul"
+            or list(end.input) != ["/flow/flows.0/Concat_output_0", mask]
+            or any(key not in outputs for key in (latent, mask))):
+        return
+
+    internal = {key for n in flow for key in n.output}
+    external = {key for n in flow for key in n.input} - internal
+    fixed = {w.name for w in graph.initializer} | {k for k, n in outputs.items() if n.op_type == "Constant"}
+    if (end.input[0] not in internal or not {latent, mask} <= external
+            or external - fixed - {latent, mask, "/Unsqueeze_output_0"}
+            or any(v.name in internal for v in graph.output)
+            or any(internal.intersection(n.input) for n in graph.node
+                   if not n.name.startswith("/flow/") and "/Mul_3_output_0" not in n.output)):
+        return
+
+    # Only accept channel operations, pointwise activations and symmetric
+    # convolutions of the standard export. Sum all radii as a safe upper
+    # bound even for parallel branches. Unknown exports keep the full flow.
+    constants = {}
+    for n in graph.node:
+        if n.op_type == "Constant" and n.attribute and n.attribute[0].name == "value":
+            value = n.attribute[0].t
+            if value.data_type == T.INT64 and list(value.dims) in ([], [1]):
+                constants[n.output[0]] = int(numpy_helper.to_array(value).item())
+    radius = 0
+    for n in flow:
+        if n.domain not in ("", "ai.onnx"):
+            return
+        if n.op_type == "Conv":
+            attrs = {a.name: helper.get_attribute_value(a) for a in n.attribute}
+            k = attrs.get("kernel_shape")
+            if (k not in ([1], [5]) or attrs.get("strides") != [1] or attrs.get("dilations") != [1]
+                    or attrs.get("pads") != [k[0] // 2] * 2 or "auto_pad" in attrs):
+                return
+            radius += k[0] // 2
+        elif n.op_type in ("Concat", "Split"):
+            if not any(a.name == "axis" and a.i == 1 for a in n.attribute):
+                return
+        elif n.op_type == "Unsqueeze":
+            if n.input[0] not in constants:
+                return
+            constants[n.output[0]] = constants[n.input[0]]
+        elif n.op_type == "Slice":
+            if len(n.input) < 4 or constants.get(n.input[3]) != 1:
+                return
+        elif n.op_type not in ("Constant", "Shape", "ConstantOfShape", "Add", "Mul", "Sub",
+                               "Exp", "Neg", "Tanh", "Sigmoid"):
+            return
+    count = frames + radius
+    if radius != 24 or count >= total:
+        return
+    # Place both slices immediately before the flow. Its channel flips
+    # and final mask must see the same length as the coupling layers.
+    nodes = []
+    for n in graph.node:
+        if n.output and n.output[0] == flow[0].output[0]:
+            names = ["vc_flow_start", "vc_flow_stop", "vc_flow_axis"]
+            for name, value in zip(names, (-count, 2147483647, 2)):
+                nodes.append(helper.make_node("Constant", [], [name],
+                             value=numpy_helper.from_array(np.array([value], np.int64))))
+            for key in (latent, mask):
+                nodes.append(helper.make_node("Slice", [key, *names], [key + "_flow_tail"]))
+        if n.name.startswith("/flow/") or "/Mul_3_output_0" in n.output:
+            for i, key in enumerate(n.input):
+                if key in (latent, mask):
+                    n.input[i] = key + "_flow_tail"
+        nodes.append(n)
+    del graph.node[:]
+    graph.node.extend(nodes)
+
+
+def _trim_residuals(graph, frames, hop):
+    """Trim the left side of the four upsampling stages on the original time grid."""
+    if (graph.output[0].name != "audio" or len(graph.output[0].type.tensor_type.shape.dim) != 1
+            or any("audio" in n.input for n in graph.node)):
+        return False
+    stages = {f"/dec/Add_{1 + i*3}": i for i in range(4)}
+    nodes = []
+    seen = []
+    scales = (hop // 40, hop // 4, hop // 2, hop)
+    # Keep 240 ms before the first residuals, then 180 ms. Recompute
+    # the padding boundary through the actual kernels and reject unknown paths.
+    cuts = (16, 22, 22, 22)
+    margin = {"/Mul_3_output_0": 0, "/dec/Transpose_output_0": 0}
+    constants = []
+
+    def constant(key, values):
+        constants.append(helper.make_node("Constant", [], [key],
+                                         value=numpy_helper.from_array(np.array(values, np.int64))))
+        return key
+
+    for original in graph.node:
+        inputs = [x for x in original.input if x in margin]
+        if not inputs or original.op_type == "Shape":
+            nodes.append(original)
+            continue
+        width = max(margin[x] for x in inputs)
+        node = original
+        if node.name in stages:
+            i = stages[node.name]
+            suffix = f"_{i}" if i else ""
+            if (node.op_type != "Add" or i != len(seen) or list(node.input) != inputs
+                    or inputs != [f"/dec/Slice{suffix}_output_0", f"/dec/noise_convs.{i}/Conv_output_0"]):
+                return False
+            seen.append(i)
+            width = max(width, cuts[i] * scales[i])
+            node = onnx.NodeProto()
+            node.CopyFrom(original)
+            for j, x in enumerate(inputs):
+                if j == 0 and i and cuts[i] == cuts[i - 1]:
+                    continue
+                name = f"vc_residual_{i}_{j}"
+                args = [x, constant(name + "_start", [-(frames - cuts[i]) * scales[i]]),
+                        constant(name + "_end", [2147483647]), constant(name + "_axis", [2])]
+                nodes.append(helper.make_node("Slice", args, [name]))
+                node.input[j] = name
+        elif node.op_type in ("ConvTranspose", "Conv"):
+            attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+            stride, = attrs.get("strides", [1])
+            left = attrs.get("pads", [0])[0]
+            if node.op_type == "ConvTranspose":
+                width = width * stride + attrs.get("dilations", [1])[0] * (attrs["kernel_shape"][0] - 1) - left
+            else:
+                width = (width + left + stride - 1) // stride
+        nodes.append(node)
+        margin[original.output[0]] = width
+    if len(seen) != 4 or margin.get("audio", 26 * hop) > 25 * hop:
+        return False
+    # The streaming ABI returns the original length. Only the discarded
+    # prefix is padded. No padded samples may reach resampling, RMS or SOLA.
+    for n in nodes:
+        if "audio" in n.output:
+            n.output[0] = "vc_residual_audio"
+    pad = constant("vc_residual_pad", [cuts[-1] * hop, 0])
+    nodes.append(helper.make_node("Pad", ["vc_residual_audio", pad], ["audio"]))
+    del graph.node[:]
+    graph.node.extend(constants)
+    graph.node.extend(nodes)
+    return True
+
+
+def waveform_tail(data: bytes, frames: int, *, crop_flow=True, crop_stages=False) -> bytes:
+    """Keep enough left context for both the flow and the local HiFi-GAN convolutions."""
     import json
 
     model = onnx.load_from_string(data)
@@ -142,6 +289,10 @@ def waveform_tail(data: bytes, frames: int) -> bytes:
             or consumers[source] != {f"/dec/noise_convs.{i}/Conv" for i in range(4)}):
         raise ValueError("Unsupported generator layout")
 
+    if crop_flow:
+        _flow_tail(graph, frames, total)
+    if crop_stages:
+        _trim_residuals(graph, frames, hop)
     nodes = []
     for node in graph.node:
         for i, key in enumerate(node.input):
