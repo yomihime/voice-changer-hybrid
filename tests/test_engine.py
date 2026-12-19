@@ -162,6 +162,61 @@ class SingleStream(unittest.TestCase):
                     expected = np.arange(end - win.decoded - 2, end - 2).clip(min=0)
                     np.testing.assert_array_equal(y, expected * (2 if offset else 1))
 
+    def test_cropped_raw_and_compaction_keep_full_silence_horizon(self):
+        from hybrid.stream import FIR, ENVELOPE_LAG
+
+        rng = np.random.default_rng(19)
+        for block, extra in ((1920, 480000), (9600, 144000), (48000, 7680)):
+            w = Window(block, extra)
+            lane = Timeline(w, 0, w.waveform)
+            raw = np.zeros(w.full * HOP + len(FIR) - 1, np.float32)
+            audio = np.zeros(w.full * 160, np.float32)
+            size, lag = w.waveform * HOP, DELAY + ENVELOPE_LAG
+            for i in range(37 + len(raw) // block):
+                x = np.zeros(block, np.int16)
+                if i < 32:
+                    x[:] = rng.integers(-32768, 32768, block, np.int16)
+                elif i == 33:
+                    x[len(raw) % block] = -1
+                raw[:-block] = raw[block:]
+                raw[-block:] = x.astype(np.float32) / 32768.
+                windows = np.lib.stride_tricks.sliding_window_view(raw[-block-len(FIR)+1:], len(FIR))
+                audio[:-block//3] = audio[block//3:]
+                audio[-block//3:] = windows[::3] @ FIR
+                lane.push(x)
+                self.assertEqual(lane.silent, not raw.any())
+                np.testing.assert_array_equal(lane.reference(size), raw[-size-lag:-lag])
+                np.testing.assert_array_equal(lane.audio, audio)
+
+    def test_deferred_pitch_drains_on_front_error_and_keeps_lane_state(self):
+        x = np.full(9600, 990, np.int16)
+        expected = self.engine.process(x)
+        self.engine.reset()
+        self.sessions.parallel_front = True
+        original = self.sessions.run
+        order = []
+
+        def enqueue(feed):
+            order.append("launch")
+            return lambda: self.sessions.run("f0", feed)
+
+        def run(stage, feed):
+            order.append(stage)
+            return original(stage, feed)
+
+        self.sessions.enqueue_pitch = enqueue
+        self.sessions.run = run
+        self.sessions.bad = "vec"
+        with self.assertRaises(ValueError):
+            self.engine.process(x)
+        self.assertEqual(order, ["launch", "vec", "f0"])
+        self.assertIsNone(self.engine.timeline)
+        self.sessions.bad = None
+        order.clear()
+        np.testing.assert_array_equal(self.engine.process(x), expected)
+        self.assertEqual(order, ["launch", "vec", "f0", "rvc"])
+        self.assertIsNone(self.engine._worker)
+
     def test_parallel_front_joins_before_reset_and_keeps_results(self):
         x = np.full(9600, 990, np.int16)
         expected = self.engine.process(x)

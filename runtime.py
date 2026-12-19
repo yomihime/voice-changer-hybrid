@@ -1012,7 +1012,7 @@ class Runtime:
         self._stages["vec"]["runs"] += 1
         return result
 
-    def run(self, name, feed):
+    def _check_input(self, name, feed):
         if self.frames is None:
             raise RuntimeError("Configure Hybrid before inference")
         info = self._stages[name]
@@ -1022,11 +1022,25 @@ class Runtime:
             dtype = np.int64 if key in ("pitch", "p_len", "sid") else np.float32
             if value.dtype != dtype:
                 raise ValueError(f"{name}.{key} requires {np.dtype(dtype)}")
-        result = self._sessions[name](feed)
+
+    def _checked_output(self, name, result):
         if not result.size or not np.isfinite(result).all():
             raise RuntimeError(f"Invalid {name} output")
-        info["runs"] += 1
+        self._stages[name]["runs"] += 1
         return result
+
+    def run(self, name, feed):
+        self._check_input(name, feed)
+        return self._checked_output(name, self._sessions[name](feed))
+
+    def enqueue_pitch(self, feed):
+        pitch = self._sessions.get("f0")
+        if (not getattr(pitch, "deferred_pitch", False)
+                or not getattr(self._sessions.get("vec"), "device_features", False)):
+            return None
+        self._check_input("f0", feed)
+        collect = pitch(feed, defer=True)
+        return lambda: self._checked_output("f0", collect())
 
     def info(self):
         devices = dict.fromkeys(stage["device"] for stage in self._stages.values())

@@ -8,6 +8,8 @@ Hybrid turns your speech into the voice you choose in [Voice Changer](https://gi
 
 Hybrid RVC uses GPU memory more efficiently and reduces work on the CPU and Intel integrated graphics. During sustained silence, Hybrid pauses some calculations and keeps the audio history needed when speech resumes.
 
+Try a 200 ms block with your usual games open. If playback stays smooth, try 160 ms and then 120 ms.
+
 ## Start with your voice file
 
 | Voice | What to set up in Server |
@@ -37,3 +39,8 @@ On Windows, install [AMD PyTorch](https://rocm.docs.amd.com/projects/radeon-ryze
 - `beatrice.py` and `beatrice_ov.py` run Beatrice ONNX models.
 
 [Build and test](BUILD.md#en) · [Client](https://github.com/yomihime/voice-changer-client) · [License](LICENSE)
+
+[Guide](https://github.com/yomihime/voice-changer/blob/master/docs/README.en.md) · [Follow the audio](https://github.com/yomihime/voice-changer/blob/master/docs/architecture.en.md)
+
+
+Hybrid code uses the [MIT license](LICENSE). Voice models, pretrained weights and runtimes have separate terms. Beatrice runs through ONNX. The official DLL is not bundled.

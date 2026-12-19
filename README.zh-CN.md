@@ -6,7 +6,9 @@ Hybrid 是 [Voice Changer](https://github.com/yomihime/voice-changer) 的实时�
 
 **Hybrid 1.18.0-rc.1 · RC 1**　更新 Client 和 Server 后，请在 Server 里单独更新 Hybrid 1.18.0-rc.1。
 
-Hybrid 的 RVC 优化了显存使用，也减轻了 CPU 和 Intel 核显的计算负担。 长时间静音时会暂停部分计算，保留重新开口需要的声音历史。
+Hybrid 的 RVC 优化了显存使用，也减轻了 CPU 和 Intel 核显的计算负担。长时间静音时会暂停部分计算，保留重新开口需要的声音历史。
+
+想开着游戏试试新音色？分块先选 200 ms，声音连贯再试试 160 ms 和 120 ms。
 
 ## 先选需要的那一项
 
@@ -37,3 +39,8 @@ Windows 下在 Hybrid 独立环境手动安装 [AMD 版 PyTorch](https://rocm.do
 - `beatrice.py` 和 `beatrice_ov.py` 负责 Beatrice ONNX 推理。
 
 [构建与测试](BUILD.md#zh) · [客户端](https://github.com/yomihime/voice-changer-client) · [许可证](LICENSE)
+
+[使用指南](https://github.com/yomihime/voice-changer/blob/master/docs/README.zh-CN.md) · [声音的去向](https://github.com/yomihime/voice-changer/blob/master/docs/architecture.zh-CN.md)
+
+
+Hybrid 代码使用 [MIT 许可证](LICENSE)。音色模型、预训练权重和运行环境各有使用条款。Beatrice 使用 ONNX 推理，不附带官方 DLL。

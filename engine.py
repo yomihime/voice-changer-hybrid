@@ -256,10 +256,19 @@ class Engine:
             self.reset()
             raise
 
+    @staticmethod
+    def _pitch_feed(state, win, options):
+        return {"waveform": state.audio[None, -win.pitch_window * 160:],
+                "threshold": np.array([options.rmvpe_threshold], np.float32)}
+
+    def _finish_pitch(self, state, feed, options, raw):
+        if self.octave_guard:
+            raw, self._corrections = _correct_octaves(raw, feed["waveform"][0])
+        return state.update_pitch(raw, options.pitch)
+
     def _analyze_pitch(self, state, win, options):
         start = perf_counter()
-        feed = {"waveform": state.audio[None, -win.pitch_window * 160:],
-                "threshold": np.array([options.rmvpe_threshold], np.float32)}
+        feed = self._pitch_feed(state, win, options)
         bridge = getattr(self.runtime, "gpu_pitch", None)
         # Unprotected FAISS mixing does not need a CPU copy of the F0 mask.
         need_mask = self.octave_guard or (options.index_rate and options.protect < .5)
@@ -269,10 +278,7 @@ class Engine:
             state.device_pitch = None
         hz = None
         if resident is None:
-            raw = self._run("f0", feed)
-            if self.octave_guard:
-                raw, self._corrections = _correct_octaves(raw, feed["waveform"][0])
-            hz = state.update_pitch(raw, options.pitch)
+            hz = self._finish_pitch(state, feed, options, self._run("f0", feed))
         return hz, resident, perf_counter() - start
 
     def _convert(self, pcm, win, options):
@@ -293,14 +299,14 @@ class Engine:
         if win != self._window:
             self.reset()
             self._window = win
+        generated = getattr(self.runtime, "waveform_frames", None) or win.decoded
         if self.timeline is None:
-            self.timeline = Timeline(win, self.seed)
+            self.timeline = Timeline(win, self.seed, generated)
         state = self.timeline
         state.push(pcm)
-        generated = getattr(self.runtime, "waveform_frames", None) or win.decoded
         # This is exactly the mask used to silence the decoder below. Never
         # classify a breath, an unvoiced consonant or even one PCM bit as idle.
-        silent = not (pcm.any() or state.raw[:-len(pcm)].any())
+        silent = state.silent
         # Always bind and exercise a fresh route once, including a new lane
         # or a shape change, even if its first packet is digital silence.
         if (silent and state.position > win.block and self.idle_skip and self._can_rest and not state.audio.any()
@@ -311,8 +317,14 @@ class Engine:
         # The two front ends read the same immutable audio slice. Each lane
         # drains its own future even on failure before resetting the timeline.
         parallel = self._pitch_input and getattr(self.runtime, "parallel_front", False)
-        future = None
-        if parallel:
+        future = collect = None
+        # CUDA can launch both graphs on this thread. With a CPU index keep
+        # pitch correction on a worker so it can overlap the FAISS search.
+        enqueue = getattr(self.runtime, "enqueue_pitch", None)
+        if parallel and enqueue and not options.index_rate and state.device_pitch is None:
+            pitch_feed = self._pitch_feed(state, win, options)
+            collect = enqueue(pitch_feed)
+        if parallel and collect is None:
             if self._worker is None:
                 self._worker = ThreadPoolExecutor(1, thread_name_prefix="hybrid-f0")
             future = self._worker.submit(self._analyze_pitch, state, win, options)
@@ -335,19 +347,27 @@ class Engine:
             searched = perf_counter()
             # Overlap the CPU RNG with outstanding front-end work. Only the
             # phase anchor below needs the revised pitch for this packet.
-            prepare_noise = self._external and future is not None
+            prepare_noise = self._external and parallel
             if prepare_noise:
                 state.advance_noise()
             # Prepare the dry level while the GPU is busy.
-            level = (state.prepare_level(generated) if future is not None
+            level = (state.prepare_level(generated) if parallel
                      and options.volume_mode == "rms" and options.rms_mix != 1 else None)
         except BaseException:
             if future is not None:
                 future.exception()
+            if collect is not None:
+                try:
+                    collect()
+                except Exception:
+                    pass  # Preserve the first front-end error.
             raise
         hz = gpu_pitch = None
         pitch_time = 0.
-        if self._pitch_input:
+        if collect is not None:
+            hz = self._finish_pitch(state, pitch_feed, options, collect())
+            pitch_time = perf_counter() - prep
+        elif self._pitch_input:
             hz, gpu_pitch, pitch_time = (future.result() if future is not None
                                          else self._analyze_pitch(state, win, options))
         pitched = perf_counter()

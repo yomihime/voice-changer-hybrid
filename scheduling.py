@@ -17,27 +17,37 @@ class ReplayQueue:
     """FIFO ownership of one graph's static buffers. Different graphs may overlap."""
 
     def __init__(self):
-        self.condition = threading.Condition()
+        self.lock = threading.Lock()
         self.tickets = deque()
+        self.contended = False
 
     def __enter__(self):
-        ticket = object()
-        with self.condition:
+        # Each waiter sleeps on its own gate. A completed replay only wakes
+        # its successor, never every audio thread competing for this graph.
+        ticket = threading.Lock()
+        with self.lock:
+            wait = bool(self.tickets)
+            if wait:
+                self.contended = True
+                ticket.acquire()
             self.tickets.append(ticket)
+        if wait:
             try:
-                while self.tickets[0] is not ticket:
-                    self.condition.wait()
+                ticket.acquire()
             except BaseException:
-                self.tickets.remove(ticket)
-                self.condition.notify_all()
+                with self.lock:
+                    first = self.tickets[0] is ticket
+                    self.tickets.remove(ticket)
+                    if first and self.tickets:
+                        self.tickets[0].release()
                 raise
         return self
 
     def __exit__(self, *exc):
-        with self.condition:
+        with self.lock:
             self.tickets.popleft()
             if self.tickets:
-                self.condition.notify_all()
+                self.tickets[0].release()
 
 
 class PitchQueue:

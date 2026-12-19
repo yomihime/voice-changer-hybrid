@@ -425,6 +425,36 @@ class SharedWorker(unittest.IsolatedAsyncioTestCase):
                 await self.request(OPEN, self.a, expect=409)
         self.assertTrue(engine.can_share)
 
+    async def test_deferred_profiles_yield_to_audio_and_finish_on_shared_open(self):
+        def ort(name, path, frames, device, directory, stream=None):
+            run, info = compile_graph(None, name, path, frames, device)
+            return run.__call__, dict(info, runtime="onnxruntime")
+
+        with patch.dict(os.environ, VC_HYBRID_POLICY="313", VC_HYBRID_WARM_PROFILES="cuda-vec"), \
+                patch("hybrid.policy.cuda_available", return_value=True), \
+                patch.object(runtime, "_ort", side_effect=ort), \
+                patch.object(runtime, "_stateless_onnx", return_value=True), \
+                patch("hybrid.transport.threading.Timer") as timer:
+            for busy in (False, True):
+                base = Runtime(self.data, self.data, "cpu", 3, Engine, Options)
+                self.app = Transport(base, "secret", defer_profiles=True)
+                self.assertTrue(base.status["model"]["ready"])
+                self.assertFalse(base.routes)
+                self.assertTrue(base.prepare_needed)
+                if busy:
+                    self.app.epoch = "active"
+                tick = timer.call_args.args[1]
+                tick()
+                self.assertEqual(bool(base.routes), not busy)
+                self.assertEqual(base.prepare_needed, busy)
+                await self.request(OPEN, self.a, **{"x-vcc-profile": "cpu"})
+                self.assertIn("cuda-vec", self.app.resident)
+                self.assertFalse(base.prepare_needed)
+                self.app.close()
+                timer.return_value.cancel.assert_called()
+                tick()
+                self.assertFalse(base.routes)
+
     async def test_policy_is_per_stage_and_route_is_per_lane(self):
         def ort(name, path, frames, device, directory, stream=None):
             run, info = compile_graph(None, name, path, frames, device)
