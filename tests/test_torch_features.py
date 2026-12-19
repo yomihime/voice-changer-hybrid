@@ -71,6 +71,64 @@ class DeviceFeatures(unittest.TestCase):
             expected = (self.audio + i).repeat(2, axis=1)[:, -9:-1] * 2
             np.testing.assert_array_equal(result, expected + 1)
 
+    def test_concurrent_pitch_and_index_snapshots_survive_stream_reuse(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import torch
+        from hybrid.torch_backend import _capture
+
+        pitch = _capture("f0", lambda waveform: waveform + 1, {"waveform": [1, 320]},
+                         torch.device("cuda", 0), True)
+
+        def replay(i):
+            return (pitch({"waveform": np.full((1, 320), i, np.float32)}),
+                    self.vec({"audio": self.audio + i}, index_frames=8))
+
+        with ThreadPoolExecutor(5) as pool:
+            snapshots = list(pool.map(replay, range(50)))
+        for i, (hz, units) in enumerate(snapshots):
+            np.testing.assert_array_equal(hz, np.full((1, 320), i + 1, np.float32))
+            np.testing.assert_array_equal(units, (self.audio[0, -5:] + i) * 2)
+
+    def test_deferred_pitch_owns_upload_and_snapshot_until_collection(self):
+        import torch
+        from hybrid.torch_backend import _capture
+
+        pitch = _capture("f0", lambda waveform, threshold: waveform + threshold,
+                         {"waveform": [1, 320], "threshold": [1]}, torch.device("cuda", 0), True)
+        x = np.zeros((1, 320), np.float32)
+        pending = []
+        for i in range(8):
+            x.fill(i)
+            pending.append(pitch({"waveform": x, "threshold": np.array([i / 2], np.float32)}, defer=True))
+        x.fill(-1)
+        for i in reversed(range(8)):
+            np.testing.assert_array_equal(pending[i](), np.full_like(x, 1.5 * i))
+
+    def test_packed_decoder_keeps_integer_ports_and_strided_tails_per_lane(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import torch
+        from hybrid.torch_backend import _capture
+
+        def decode(feats, sid, pitch, noise, excitation):
+            return feats + sid + pitch + noise[:, 0] + excitation[:, -4:, 0]
+
+        decode.excitation_frames = 1
+        decode.flow_frames = 4
+        dec = _capture("rvc", decode, {"feats": [1, 4], "sid": [1], "pitch": [1, 4],
+                                      "noise": [1, 192, 9], "excitation": [1, 960, 1]},
+                       torch.device("cuda", 0), True)
+
+        def run(i):
+            return dec({"feats": np.full((1, 4), i, np.float32), "sid": np.array([i], np.int64),
+                        "pitch": np.arange(4, dtype=np.int64)[None],
+                        "noise": np.arange(192 * 9, dtype=np.float32).reshape(1, 192, 9),
+                        "excitation": np.full((1, 960, 1), i, np.float32)})
+
+        with ThreadPoolExecutor(5) as pool:
+            snapshots = list(pool.map(run, range(40)))
+        for i, result in enumerate(snapshots):
+            np.testing.assert_array_equal(result, np.array([[5, 7, 9, 11]]) + 3 * i)
+
     def test_bad_shape_and_nonfinite_leading_context(self):
         with self.assertRaises(ValueError):
             self.vec({"audio": self.audio}, feature_frames=24)

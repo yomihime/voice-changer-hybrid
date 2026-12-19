@@ -748,7 +748,7 @@ def main():
             import faiss
         except (ImportError, OSError):
             print("FAISS unavailable. Index mixing requires FAISS.", file=sys.stderr)
-    transport = Transport(runtime, config["token"])
+    transport = Transport(runtime, config["token"], defer_profiles=True)
     try:
         server = uvicorn.Server(uvicorn.Config(
             transport, lifespan="off", proxy_headers=False, access_log=False,

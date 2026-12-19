@@ -241,7 +241,7 @@ class Stream:
 class Transport(Stream):
     """The original exclusive stream also owns admission and the writable library."""
 
-    def __init__(self, runtime, token):
+    def __init__(self, runtime, token, *, defer_profiles=False):
         super().__init__(runtime, 0, None)
         self.token = token.encode()
         self.library = Library(self)
@@ -250,7 +250,44 @@ class Transport(Stream):
         self.scheduler = Scheduler()
         self.last_writer = {str(i): 0 for i in range(runtime.max_lanes)}
         self.resident = set()
-        self.prepare()
+        self._warm_timer = None
+        if defer_profiles and runtime.policy.warm and runtime.status.get("shared_capacity"):
+            # The default route is already usable. Keep pinned voices available,
+            # but let an exclusive client restore its actual block shape before
+            # compiling additional routes which a shape change would discard.
+            self.prepare_slots(runtime)
+            runtime.prepare_needed = True
+            self._warm_timer = threading.Timer(10, self._warm_idle)
+            self._warm_timer.daemon = True
+            self._warm_timer.start()
+        else:
+            self.prepare()
+
+    def _warm_idle(self):
+        # Serialize graph construction with configuration, admission and close.
+        # Never compile alongside live audio. First shared admission completes
+        # any remaining prewarm synchronously before admitting another writer.
+        for item in self.runtime.policy.warm:
+            with self.lock:
+                if (self._warm_timer is None or self.writer or self.lanes or self.epoch
+                        or not self.runtime.prepare_needed):
+                    return
+                if not self._prepare_profile(item):
+                    break
+        with self.lock:
+            if self._warm_timer is not None and not self.writer and not self.lanes:
+                self.runtime.prepare_needed = False
+
+    def _stop_warmup(self):
+        # Signal before taking the configuration lock. If a route is already
+        # compiling, a waiting client should never wait for the next one too.
+        timer, self._warm_timer = self._warm_timer, None
+        if timer is not None:
+            timer.cancel()
+
+    def change(self, headers, setting=None):
+        self._stop_warmup()
+        return super().change(headers, setting)
 
     def route_id(self, voice, profile, preference):
         base = self.runtime
@@ -271,19 +308,25 @@ class Transport(Stream):
             return
         base.prepare_needed = False
         self.prepare_slots(base)
-        self.resident.clear()
+        self.resident.intersection_update(base.routes)
         for item in base.policy.warm:
-            pref, _, name = item.rpartition(":")
-            try:
-                route_id = self.route_id(base.slots[base.slot], name, pref or "auto")
-                if route_id == base.profile or route_id in base.routes:
-                    continue
-                if self.pool_status(profile=name)["reason"]:
-                    break
-                self.prepare_slots(base.create_route(name, preference=pref or "auto", route_id=route_id))
-                self.resident.add(route_id)
-            except Exception as exc:
-                print(f"Hybrid profile {name} unavailable ({type(exc).__name__})", file=sys.stderr)
+            if not self._prepare_profile(item):
+                break
+
+    def _prepare_profile(self, item):
+        base = self.runtime
+        pref, _, name = item.rpartition(":")
+        try:
+            route_id = self.route_id(base.slots[base.slot], name, pref or "auto")
+            if route_id == base.profile or route_id in base.routes:
+                return True
+            if self.pool_status(profile=name)["reason"]:
+                return False
+            self.prepare_slots(base.create_route(name, preference=pref or "auto", route_id=route_id))
+            self.resident.add(route_id)
+        except Exception as exc:
+            print(f"Hybrid profile {name} unavailable ({type(exc).__name__})", file=sys.stderr)
+        return True
 
     def prepare_slots(self, base):
         if not base.policy.enabled and base.parallel not in ("threads", "serial"):
@@ -386,6 +429,8 @@ class Transport(Stream):
 
     def session(self, identity, opening, slot=None, profile=None, preference=None):
         lane, writer, lease = identity
+        if opening:
+            self._stop_warmup()
         with self.lock:
             if not opening:
                 # A timeout can deliver close before open. Fence even that late open.
@@ -470,6 +515,7 @@ class Transport(Stream):
             return JSONResponse({"info": stream.runtime.info, "status": stream.runtime.status})
 
     def close(self):
+        self._stop_warmup()
         with self.lock:
             for lane in tuple(self.lanes):
                 self.retire(lane)

@@ -8,6 +8,8 @@
 
 Hybrid の RVC で、GPU メモリの使い方を見直し、CPU や Intel 内蔵 GPU での処理も軽くしました。 無音が続くと計算の一部を休ませ、話し始めに必要な音の履歴は残します。
 
+ゲームや配信と一緒なら 200 ms から始めてみてください。音が滑らかなら、160 ms、120 ms と少しずつ短くできます。
+
 ## 最初に選ぶもの
 
 | 使いたい声 | Server で用意するもの |
@@ -37,3 +39,8 @@ Windows では Hybrid 専用の環境に [AMD 版 PyTorch](https://rocm.docs.amd
 - `beatrice.py` と `beatrice_ov.py` が Beatrice ONNX を処理します。
 
 [ビルドとテスト](BUILD.md) · [Client](https://github.com/yomihime/voice-changer-client) · [ライセンス](LICENSE)
+
+[使い方](https://github.com/yomihime/voice-changer/blob/master/docs/README.md) · [声の通り道](https://github.com/yomihime/voice-changer/blob/master/docs/architecture.md)
+
+
+[MIT](LICENSE) は Hybrid のコードに適用されます。音声モデル、重み、実行環境にはそれぞれの利用条件があります。Beatrice は ONNX で処理し、公式 DLL は同梱しません。

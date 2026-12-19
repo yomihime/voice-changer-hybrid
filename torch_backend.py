@@ -3,7 +3,7 @@ from pathlib import Path
 from functools import lru_cache
 import math
 import os
-from threading import Lock
+from threading import Lock, local
 from typing import NamedTuple
 
 import numpy as np
@@ -309,6 +309,40 @@ class _Features:
         target.copy_(self.tensor)
 
 
+class _Upload:
+    """One transfer per replay for fixed-shape CPU inputs, excluding features."""
+
+    def __init__(self, data):
+        self.layout = {}
+        size = 0
+        for key, tensor in data.items():
+            if key == "feats":
+                continue
+            end = size + tensor.nbytes
+            self.layout[key] = slice(size, end), tensor.dtype, tensor.shape
+            size = (end + 255) // 256 * 256
+        self.buffer = torch.zeros(size, dtype=torch.uint8, device=next(iter(data.values())).device)
+        data.update(self.views(self.buffer))
+        self.cache = local()
+
+    def views(self, buffer):
+        return {key: buffer[span].view(dtype).view(shape)
+                for key, (span, dtype, shape) in self.layout.items()}
+
+    def prepare(self, feed, slices):
+        # Only put a slab back after the replay's completion fence. A failed
+        # copy or replay must never let a later call overwrite in-flight DMA.
+        cached = getattr(self.cache, "slot", None)
+        if cached is None:
+            host = torch.zeros_like(self.buffer, device="cpu", pin_memory=True)
+            cached = host, {k: v.numpy() for k, v in self.views(host).items()}
+        self.cache.slot = None
+        for key, target in cached[1].items():
+            value = feed[key]
+            np.copyto(target, value[slices[key]] if key in slices else value)
+        return cached
+
+
 def _capture(name, fn, inputs, device, strict):
     # Capture separately. The two front ends can overlap, so their memory
     # pools must not alias. TF32 settings are process-wide during capture.
@@ -337,6 +371,8 @@ def _capture(name, fn, inputs, device, strict):
                 data = {k: torch.zeros(shape, device=device, dtype=(
                     torch.int64 if k in ("sid", "pitch", "p_len") else torch.float32))
                     for k, shape in inputs.items()}
+                upload = (_Upload(data) if name in ("rvc", "f0") and not torch.version.hip
+                          and len(data) > 1 else None)
                 if "p_len" in data:
                     data["p_len"].fill_(inputs["feats"][1])
                 for _ in range(3):
@@ -357,11 +393,19 @@ def _capture(name, fn, inputs, device, strict):
     replay_lock = ReplayQueue()
 
     @torch.inference_mode()
-    def replay(feed, _weights=fn, *, feature_frames=None, index_frames=None):
+    def replay(feed, _weights=fn, *, feature_frames=None, index_frames=None, defer=False):
         # The graph stores device addresses. Keep the module and constants alive.
+        slot = upload.prepare(feed, slices) if upload is not None else None
         with replay_lock, torch.cuda.device(device), torch.cuda.stream(stream):
             features = feed.get("feats")
+            # Deferred pitch and contended graphs release the queue before
+            # waiting. Dedicated CPU index reads can still copy synchronously.
+            asynchronous = not torch.version.hip and (defer or name == "rvc" or replay_lock.contended)
+            if slot is not None:
+                upload.buffer.copy_(slot[0], non_blocking=True)
             for key, value in feed.items():
+                if upload is not None and key in upload.layout:
+                    continue
                 if key == "feats" and isinstance(value, _Features):
                     value.copy_to(data[key], stream)
                 elif key == "feats" and isinstance(value, _IndexFeatures):
@@ -369,29 +413,44 @@ def _capture(name, fn, inputs, device, strict):
                 else:
                     if key in slices:
                         value = np.ascontiguousarray(value[slices[key]])
-                    data[key].copy_(torch.from_numpy(value), non_blocking=name == "rvc" and not torch.version.hip)
+                    data[key].copy_(torch.from_numpy(value), non_blocking=asynchronous or
+                                    (name == "vec" and not torch.version.hip))
             graph.replay()
             if feature_frames is not None:
                 return _Features(output, feature_frames, stream)
+            snapshot = output
             if index_frames is not None:
                 count = index_frames // 2 + 1
                 if output.ndim != 3 or output.shape[0] != 1 or output.shape[2] != 768 or count > output.shape[1]:
                     raise ValueError("Invalid ContentVec window")
-                return output[0, -count:].cpu().numpy()
-            # Snapshot each waveform into its own pinned buffer on the replay
-            # stream. Later lanes can enqueue work while this lane waits.
-            if name == "rvc" and not torch.version.hip:
-                result = torch.empty_like(output, device="cpu", pin_memory=True)
-                result.copy_(output, non_blocking=True)
+                snapshot = output[0, -count:]
+            # The graph owns the static result. Queue a private snapshot before
+            # handing off the graph, then wait outside the FIFO, including for
+            # RMVPE and the ContentVec tail consumed by a CPU index.
+            if asynchronous:
+                result = torch.empty_like(snapshot, device="cpu", pin_memory=True)
+                result.copy_(snapshot, non_blocking=True)
                 ready = stream.record_event()
             else:
-                result, ready = output.cpu(), None
+                result, ready = snapshot.cpu(), None
+        if defer:
+            def collect():
+                ready.synchronize()
+                if slot is not None:
+                    upload.cache.slot = slot
+                return result.numpy()
+            return collect
         if ready is not None:
             ready.synchronize()
+        if slot is not None:
+            upload.cache.slot = slot
         if isinstance(features, _Features) and not features.valid.item():
             raise RuntimeError("Invalid ContentVec output")
         return result.numpy()
     replay.device_features = name == "vec"
+    # A capability flag avoids a self-referencing closure that would keep
+    # captured graph buffers alive after switching models.
+    replay.deferred_pitch = name == "f0" and upload is not None
     if name == "rvc":
         replay.pack_index = _IndexFeatures
     return replay

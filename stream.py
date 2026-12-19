@@ -249,13 +249,40 @@ def _repair_overlap(tail, search, offset):
     return repaired
 
 
+class _History:
+    """Contiguous input for FIR and model views, with amortized compaction."""
+
+    def __init__(self, size, step):
+        self.size = size
+        self.step = step
+        self.start = 0
+        # At most 25% extra for long histories, no padding for short ones.
+        self.storage = np.zeros(size + min(size // 4, 16 * step) // step * step, np.float32)
+
+    def advance(self):
+        start = self.start + self.step
+        if start + self.size > self.storage.size:
+            self.storage[:self.size - self.step] = self.storage[start:self.start + self.size]
+            start = 0
+        self.start = start
+        return self.storage[start:start + self.size]
+
+
 class Timeline:
-    def __init__(self, window, seed):
+    def __init__(self, window, seed, waveform_frames=None):
         self.window = window
         self.fade = np.sin(np.linspace(0, pi / 2, window.overlap, dtype=np.float32)) ** 2
         self.position = 0
-        self.raw = np.zeros(window.full * HOP + len(FIR) - 1, np.float32)
-        self.audio = np.zeros(window.full * 160, np.float32)
+        # Only the envelope, FIR and dry level need 48 kHz samples. Keep the
+        # original silence horizon even when the waveform graph is cropped.
+        self._horizon = window.full * HOP + len(FIR) - 1
+        self._zeros = self._horizon
+        size = (waveform_frames * HOP + DELAY + ENVELOPE_LAG
+                if waveform_frames else self._horizon)
+        self._raw = _History(size, window.block)
+        self._audio = _History(window.full * 160, window.block // 3)
+        self.raw = self._raw.storage[:self._raw.size]
+        self.audio = self._audio.storage[:self._audio.size]
         self.pitch = np.zeros(window.full, np.float32)
         self.device_pitch = None
         self.tail = None
@@ -269,18 +296,28 @@ class Timeline:
 
     def push(self, pcm):
         n = self.window.block
-        self.raw[:-n] = self.raw[n:]
-        self.raw[-n:] = pcm.astype(np.float32) / 32768.
+        if pcm[-1]:
+            self._zeros = 0
+        elif pcm.any():
+            self._zeros = int(np.argmax(pcm[::-1] != 0))
+        else:
+            self._zeros = min(self._horizon, self._zeros + n)
+        self.raw = self._raw.advance()
+        np.multiply(pcm, np.float32(1 / 32768.), out=self.raw[-n:])
         # FIR windows end at input indices 0, 3, 6 ... relative to this block.
         windows = np.lib.stride_tricks.sliding_window_view(
             self.raw[-n - len(FIR) + 1:], len(FIR)
         )[::3]
-        self.audio[:-n//3] = self.audio[n//3:]
+        self.audio = self._audio.advance()
         self.audio[-n//3:] = windows @ FIR
         h = self.window.hop
         self.pitch[:-h] = self.pitch[h:]
         self.pitch[-h:] = 0
         self.position += n
+
+    @property
+    def silent(self):
+        return self._zeros == self._horizon
 
     def update_pitch(self, hz, semitones):
         n = self.window.pitch_window
