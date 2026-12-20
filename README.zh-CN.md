@@ -4,7 +4,7 @@
 
 Hybrid 是 [Voice Changer](https://github.com/yomihime/voice-changer) 的实时变声引擎。手里有喜欢的音色了？看一眼文件名末尾的 PTH、ONNX 或 ZIP，就知道从哪里开始啦。
 
-**Hybrid 1.18.0-rc.1 · RC 1**　更新 Client 和 Server 后，请在 Server 里单独更新 Hybrid 1.18.0-rc.1。
+**Hybrid 1.18.0-rc.2 · RC 2**　更新 Client 和 Server 后，请在 Server 里单独更新 Hybrid 1.18.0-rc.2。
 
 Hybrid 的 RVC 优化了显存使用，也减轻了 CPU 和 Intel 核显的计算负担。长时间静音时会暂停部分计算，保留重新开口需要的声音历史。
 

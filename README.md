@@ -4,7 +4,7 @@
 
 [Voice Changer](https://github.com/yomihime/voice-changer) で、あなたの声を好きな音色に変えるエンジンです。お手元のモデルは PTH、ONNX、それとも ZIP？ ファイルの名前の最後を、ちょこっと見てみてね。
 
-**Hybrid 1.18.0-rc.1 · RC 1**　Client と Server を更新したら、Server で Hybrid 1.18.0-rc.1 も選んでね。
+**Hybrid 1.18.0-rc.2 · RC 2**　Client と Server を更新したら、Server で Hybrid 1.18.0-rc.2 も選んでね。
 
 Hybrid の RVC で、GPU メモリの使い方を見直し、CPU や Intel 内蔵 GPU での処理も軽くしました。 無音が続くと計算の一部を休ませ、話し始めに必要な音の履歴は残します。
 

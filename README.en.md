@@ -4,7 +4,7 @@
 
 Hybrid turns your speech into the voice you choose in [Voice Changer](https://github.com/yomihime/voice-changer). Found a voice you like? Take a peek at the end of its filename to get started.
 
-**Hybrid 1.18.0-rc.1 · RC 1**　Update Client and Server, then update Hybrid to 1.18.0-rc.1 in Server.
+**Hybrid 1.18.0-rc.2 · RC 2**　Update Client and Server, then update Hybrid to 1.18.0-rc.2 in Server.
 
 Hybrid RVC uses GPU memory more efficiently and reduces work on the CPU and Intel integrated graphics. During sustained silence, Hybrid pauses some calculations and keeps the audio history needed when speech resumes.
 
