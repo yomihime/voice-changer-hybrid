@@ -1,4 +1,4 @@
-# Hybrid 1.18.0-rc.1
+# Hybrid 1.18.0-rc.2
 
 [日本語](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md)
 
@@ -16,7 +16,7 @@ Check out this repository as `hybrid` under a matching Windows x64 Voice Changer
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m unittest discover -s hybrid/tests
-.\.venv\Scripts\python.exe -B hybrid/build.py dist/hybrid-1.18.0-rc.1
+.\.venv\Scripts\python.exe -B hybrid/build.py dist/hybrid-1.18.0-rc.2
 ```
 
 <a id="torch-cuda"></a>
@@ -240,7 +240,7 @@ python -m hybrid.ov_gpu --clear-cache
 ### 別の場所から · 独立检出 · Separate checkout
 
 ```powershell
-python build.py dist/hybrid-1.18.0-rc.1 --host E:\src\voice-changer
+python build.py dist/hybrid-1.18.0-rc.2 --host E:\src\voice-changer
 ```
 
-`VERSION` → `rvc-hybrid-engine-1.18.0-rc.1-windows-x64-cpu.zip` + `SHA256SUMS`
+`VERSION` → `rvc-hybrid-engine-1.18.0-rc.2-windows-x64-cpu.zip` + `SHA256SUMS`
