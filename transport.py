@@ -296,6 +296,12 @@ class Transport(Stream):
         if not base.policy.enabled:
             return profile
         actual = base.policy.compatible(voice, profile, preference, embedder=base._key_for(voice))
+        if (actual == "torch" and profile in ("cuda-all-e", "cuda-all-d", "cuda-all-f")
+                and os.environ.get("VC_HYBRID_VARIANT", "").startswith("torch-rtx-")):
+            # Explicit PyTorch must not inherit an automatically accelerated lane.
+            if profile != base.profile or preference != base.preference or actual != base.effective:
+                return f"{preference}:{profile}"
+            return profile
         if base.policy.torch_cuda and base.policy.ort_cuda and actual in ("ort", "torch") and gpu_ids(profile):
             if profile != base.profile or actual != base.effective:
                 return f"{actual}:{profile}"
@@ -362,6 +368,10 @@ class Transport(Stream):
                 voice = base.slots[slot]
                 if base.effective == "torch" and not voice.checkpoint:
                     return None
+                if (base.effective == "torch" and getattr(base.engine.runtime, "rtx_model", None) is not None
+                        and not voice.needs_export and voice.metadata.get("f0")
+                        and voice.metadata.get("samplingRate") == 48000 and base._key_for(voice) is None):
+                    return base.engine.runtime.cached_decoder(voice.checkpoint, rtx_source=voice.model)
                 return base.engine.runtime.cached_decoder(voice.checkpoint if base.effective == "torch" else voice.model)
         return True
 

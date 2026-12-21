@@ -10,9 +10,9 @@ from weakref import WeakValueDictionary
 import numpy as np
 
 if __package__:
-    from .stream import Window, Timeline, coarse_pitch, decoder_pcm, CONTEXT, OVERLAP, CONTEXTS, OVERLAPS, DECODER_HISTORY
+    from .stream import Window, Timeline, coarse_pitch, decoder_pcm, CONTEXT, OVERLAP, CONTEXTS, OVERLAPS, DECODER_HISTORY, HOP, SEARCH
 else:
-    from stream import Window, Timeline, coarse_pitch, decoder_pcm, CONTEXT, OVERLAP, CONTEXTS, OVERLAPS, DECODER_HISTORY
+    from stream import Window, Timeline, coarse_pitch, decoder_pcm, CONTEXT, OVERLAP, CONTEXTS, OVERLAPS, DECODER_HISTORY, HOP, SEARCH
 
 
 @dataclass(frozen=True)
@@ -26,11 +26,13 @@ class Options:
     overlap: int = OVERLAP
     volume_mode: str = "rms"
     rmvpe_threshold: float = .03
+    index_scope: str = "auto"
 
     def __post_init__(self):
         if not (type(self.pitch) is int and type(self.speaker) is int
                 and -48 <= self.pitch <= 48 and 0 <= self.speaker <= 65535
                 and 0 <= self.index_rate <= 1 and 0 <= self.protect <= .5
+                and self.index_scope in ("auto", "full", "recent", "short")
                 and self.volume_mode in ("rms", "sqrt", "off") and 0 <= self.rmvpe_threshold <= 1
                 and 0 <= self.rms_mix <= 1 and type(self.extra) is int and type(self.overlap) is int
                 and self.extra in CONTEXTS and self.overlap in OVERLAPS):
@@ -155,11 +157,14 @@ class Engine:
     def can_share(self):
         return not self.closed and self._frames is not None and self._external and self.runtime.can_share
 
-    def fork(self, model=None, index=None, *, separate_cuda=False, vec=None):
+    def fork(self, model=None, index=None, *, separate_cuda=False, vec=None, rtx_model=None):
         if not self.can_share:
             raise ValueError("Engine unavailable for sharing")
+        overrides = {"vec": vec} if vec else {}
+        if rtx_model is not None:
+            overrides["rtx_model"] = rtx_model
         child = Engine(None, None, index=self.index_path if model is None else index,
-                       seed=self.seed, runtime=self.runtime.fork(model, separate_cuda=separate_cuda, **({"vec": vec} if vec else {})))
+                       seed=self.seed, runtime=self.runtime.fork(model, separate_cuda=separate_cuda, **overrides))
         child._frames = self._frames
         child._indexes = self._indexes
         child._window = self._window
@@ -216,6 +221,24 @@ class Engine:
         confidence = np.clip(1 - dist[:, :1] / np.maximum(energy, 1e-8), 0, 1)
         return units + confidence * (mixed - units)
 
+    def _retrieve(self, units, win, scope):
+        # Restrict the time span of queries, never the FAISS database. Older
+        # decoder positions retain their own L12 features and alignment.
+        if scope == "auto":
+            tier = getattr(self.runtime, "index_tier", None)
+            scope = {"E": "recent", "D": "recent", "F": "short", "G": "short"}.get(tier, "full")
+        if scope == "full":
+            return self._neighbors(units)
+        # Cover the whole output, fade and SOLA search even for 1 s blocks.
+        # The expanded grid uses a half-hop at each end.
+        span = win.block + win.overlap + SEARCH
+        count = max(42 if scope == "recent" else 16, 1 + (span + 2 * HOP - 1) // (2 * HOP))
+        if count >= len(units):
+            return self._neighbors(units)
+        result = units.copy()
+        result[-count:] = self._neighbors(units[-count:])
+        return result
+
     @staticmethod
     def _expand(units, nearest, pitch, options):
         # Only protection needs a per-10 ms weight. Otherwise mix each
@@ -248,7 +271,8 @@ class Engine:
             raise ValueError("Expected mono signed 16-bit PCM")
         win = Window(len(pcm), options.extra, options.overlap,
                      getattr(self.runtime, "history", DECODER_HISTORY),
-                     fast_waveform=getattr(self.runtime, "fast_waveform", False))
+                     fast_waveform=getattr(self.runtime, "fast_waveform", False),
+                     short_pitch_tier=getattr(self.runtime, "short_pitch_tier", None))
         try:
             return self._convert(pcm, win, options)
         except Exception:
@@ -314,6 +338,24 @@ class Engine:
             return self._idle(state, win, options, generated, start)
         self._silent_pitch = None
         prep = perf_counter()
+        pipeline = (not options.index_rate and not self.octave_guard and self._external
+                    and getattr(self.runtime, "run_pipeline", None))
+        if pipeline:
+            result = pipeline(state, options)
+            if result is not None:
+                decoded, raw, level = result
+                # Keep the CPU history current for FAISS, idle and staged execution.
+                hz = state.update_pitch(raw, options.pitch)
+                state.sources(hz, prepared=True)
+                inferred = perf_counter()
+                elapsed = dict(prepare=prep-start, features=0., pitch=0., front=0., index=0.,
+                               condition=0., decode=0., pipeline=inferred-prep)
+                if silent:
+                    decoded.fill(0)
+                pcm_out = self._finish(options, decoder_pcm(decoded, generated), start, inferred,
+                                       elapsed, hz, None, level=level, parallel=True, resident=True)
+                self.last.update(singleGraph=True, gpuPitch=True)
+                return pcm_out
         # The two front ends read the same immutable audio slice. Each lane
         # drains its own future even on failure before resetting the timeline.
         parallel = self._pitch_input and getattr(self.runtime, "parallel_front", False)
@@ -343,7 +385,7 @@ class Engine:
                     units = tail
             encoded = perf_counter()
             # FAISS only depends on ContentVec. Do not wait for RMVPE here.
-            nearest = self._neighbors(units) if options.index_rate else None
+            nearest = self._retrieve(units, win, options.index_scope) if options.index_rate else None
             searched = perf_counter()
             # Overlap the CPU RNG with outstanding front-end work. Only the
             # phase anchor below needs the revised pitch for this packet.
@@ -388,6 +430,8 @@ class Engine:
                                       prepared=prepare_noise))
         ready = perf_counter()
         decoded = self._run("rvc", feed)
+        if pipeline:
+            self.runtime.prepare_pipeline(win)
         inferred = perf_counter()
         if silent:
             decoded = np.zeros_like(decoded)

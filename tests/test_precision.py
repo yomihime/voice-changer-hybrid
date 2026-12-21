@@ -59,6 +59,33 @@ def types(data):
 
 
 class PrecisionTest(unittest.TestCase):
+    def test_rtx_half_convolutions_keep_phase_and_residuals_in_float(self):
+        from hybrid.precision import rtx_decoder
+
+        net = decoder()
+        with self.assertRaises(ValueError):
+            rtx_decoder(net.SerializeToString())
+        for port in (*net.graph.input, *net.graph.output):
+            port.CopyFrom(helper.make_tensor_value_info(port.name, T.FLOAT, [1, 1, 8]))
+        nodes = net.graph.node
+        nodes[-1].input[1] = "wet"
+        nodes.insert(len(nodes) - 1, helper.make_node("Conv", ["feats", "weight"], ["flow"], name="/flow/conv"))
+        nodes.insert(len(nodes) - 1, helper.make_node("ConvTranspose", ["flow", "weight"], ["wet"], name="/dec/up"))
+        net.graph.initializer.append(numpy_helper.from_array(np.ones((1, 1, 1), np.float32), "weight"))
+        converted = rtx_decoder(net.SerializeToString())
+        precisions = types(converted)
+        for key in ("sum", "integral", "hybrid_phase", "sin", "audio"):
+            self.assertEqual(precisions[key], T.FLOAT)
+        graph = onnx.load_from_string(converted).graph
+        producers = {key: node for node in graph.node for key in node.output}
+        for key in ("flow", "wet"):
+            cast = producers[key]
+            self.assertEqual((cast.op_type, cast.attribute[0].i), ("Cast", T.FLOAT))
+            for port in producers[cast.input[0]].input:
+                self.assertEqual((producers[port].op_type, producers[port].attribute[0].i), ("Cast", T.FLOAT16))
+        for key in ("sum", "integral", "hybrid_phase", "sin", "audio"):
+            self.assertEqual(producers[key], next(n for n in nodes if key in n.output))
+
     @unittest.skipUnless(find_spec("onnxruntime"), "ORT not installed")
     def test_tail_slices_both_branches_after_full_phase(self):
         import onnxruntime as ort
@@ -105,6 +132,39 @@ class PrecisionTest(unittest.TestCase):
             self.assertFalse(cropped[:22 * 480].any())
             keep = (frames - 22) * 480
             np.testing.assert_allclose(cropped[-keep:], run(full)[-keep:], atol=1e-6)
+
+        for cuts in ((20, 25, 25, 25), (20, 22, 25, 25)):
+            trimmed = run(waveform_tail(full, 60, crop_stages=True, precise_cuts=cuts))
+            self.assertFalse(trimmed[:25 * 480].any())
+            np.testing.assert_array_equal(trimmed[26 * 480:], run(full)[-34 * 480:])
+            self.assertEqual(waveform_tail(full, 44, crop_stages=True, precise_cuts=cuts),
+                             waveform_tail(full, 44, crop_stages=True))
+
+        # A wider first residual is safe for the ordinary 400 ms tail, but
+        # exceeds the progressive budget (160 ms cut + 100 ms left radius).
+        wide = onnx.load_from_string(full)
+        graph = wide.graph
+        first = next(i for i, n in enumerate(graph.node) if n.name == "/dec/Add_1")
+        graph.node[first].output[0] = "before_wide"
+        graph.initializer.append(numpy_helper.from_array(np.ones((1, 1, 3), np.float32), "wide"))
+        graph.node.insert(first + 1, node("Conv", ["before_wide", "wide"], ["x1"],
+                                          kernel_shape=[3], dilations=[120], pads=[120, 120]))
+        # A 70 ms radius exceeds the precise limit (200 + 70 > 260 ms),
+        # but fits the standard one (160 + 70 < 250 ms).
+        intermediate = onnx.load_from_string(wide.SerializeToString())
+        for attr in intermediate.graph.node[first + 1].attribute:
+            if attr.name in ("dilations", "pads"):
+                attr.ints[:] = [84] * len(attr.ints)
+        intermediate = intermediate.SerializeToString()
+        regular = waveform_tail(intermediate, 60, crop_stages=True)
+        self.assertNotEqual(regular, waveform_tail(intermediate, 60))
+        self.assertEqual(waveform_tail(intermediate, 60, crop_stages=True, precise_cuts=(20, 25, 25, 25)),
+                         regular)
+        wide = wide.SerializeToString()
+        self.assertEqual(waveform_tail(wide, 60, crop_stages=True), waveform_tail(wide, 60))
+        self.assertEqual(waveform_tail(wide, 60, crop_stages=True, precise_cuts=(20, 25, 25, 25)),
+                         waveform_tail(wide, 60))
+
         next(n for n in g.node if n.name == "/dec/Add_10").name = "unknown"
         original = m.SerializeToString()
         self.assertEqual(waveform_tail(original, 60, crop_stages=True), waveform_tail(original, 60))

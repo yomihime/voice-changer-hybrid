@@ -148,6 +148,10 @@ class Runtime:
                 path = self.embedders.get(key, Path(self.pretrain) / "content_vec_500.onnx")
                 parent_key = getattr(shared_from.engine, "embedder_key", None)
                 alternate = {"vec": path} if key != parent_key else {}
+                if (getattr(getattr(shared_from.engine, "runtime", None), "rtx_model", None) is not None
+                        and not slot.needs_export and slot.metadata.get("f0")
+                        and slot.metadata.get("samplingRate") == 48000 and key is None):
+                    alternate["rtx_model"] = slot.model
                 model = slot.checkpoint if self.effective == "torch" else slot.model
                 self.engine = shared_from.engine.fork(model, slot.index, **alternate)
             self.engine.embedder_key = self._key_for(self.slots[self.slot])
@@ -204,7 +208,8 @@ class Runtime:
                 self.slots[number], self.profile, self.preference if preference is None else preference,
                 embedder=self._key_for(self.slots[number])) != self.effective:
             raise ValueError("Shared route incompatible with voice")
-        if self.slots[number].needs_export and self.effective != "torch":
+        if self.slots[number].needs_export and (self.effective != "torch" or
+                getattr(getattr(self.engine, "runtime", None), "rtx_model", None) is not None):
             self.slots[number] = self.catalog.materialize(self.root, self.slots[number])
         child = Runtime(self.root.parent, self.pretrain, self.profile, number,
                         self.engine_type, self.options_type, shared_from=self, lane=lane)
@@ -398,7 +403,27 @@ class Runtime:
                 candidate.reuse_from(previous, self._take_standby(number, chunk or self.chunk))
             else:
                 self._take_standby()
-            candidate.warmup((chunk or self.chunk) * 128, options)
+            accelerated = False
+            if selected == "torch" and os.environ.get("VC_HYBRID_VARIANT", "").startswith("torch-rtx-"):
+                if __package__:
+                    from . import rtx
+                else:
+                    import rtx
+                try:
+                    if rtx.eligible(candidate.runtime, preference, slot):
+                        if slot.needs_export:
+                            slot = self.slots[number] = self.catalog.materialize(self.root, slot)
+                        candidate.runtime.rtx_model = slot.model
+                        candidate.warmup((chunk or self.chunk) * 128, options)
+                        accelerated = True
+                except Exception as exc:
+                    # Only preparation can retry. Never replay a live audio packet.
+                    print("TensorRT-RTX unavailable, using PyTorch CUDA:", type(exc).__name__, file=sys.stderr)
+                    candidate.runtime.close()
+                    candidate.runtime.rtx_model = None
+                    candidate._frames = None
+            if not accelerated:
+                candidate.warmup((chunk or self.chunk) * 128, options)
             candidate.reset()
             if self.catalog.read_slot(self.root, number) != slot:
                 raise ValueError("Slot changed during warmup")
@@ -551,6 +576,11 @@ class Runtime:
                     self.select(self.slot, chunk=self.chunk, options=replace(self.options, speaker=int(value)))
             else:
                 raise ValueError("Invalid Beatrice control")
+        elif key == "indexScope":
+            params = self.slots[self.slot].metadata["descriptor"]["parameters"]
+            if "index_scope" not in params or value not in ("auto", "full", "recent", "short"):
+                raise ValueError("Invalid index scope")
+            self.options = replace(self.options, index_scope=value)
         elif key == "volumeMode":
             if value not in ("rms", "sqrt", "off"):
                 raise ValueError("Invalid volume mode")
@@ -688,6 +718,7 @@ class Runtime:
             "tran": options.pitch, "dstId": options.speaker, "indexRatio": options.index_rate,
             "protect": options.protect, "rmsMixRate": options.rms_mix,
             "volumeMode": options.volume_mode, "rmvpeThreshold": options.rmvpe_threshold,
+            "indexScope": options.index_scope,
         }
 
     def close(self):

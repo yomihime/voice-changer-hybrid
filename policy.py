@@ -88,6 +88,8 @@ RUNTIMES = {
     "torch-ov": ("torch", "openvino"),
     "torch-all": ("torch", "onnxruntime", "openvino"),
 }
+RUNTIMES.update({key.replace("torch-", "torch-rtx-"): value
+                 for key, value in RUNTIMES.items() if key.startswith("torch-")})
 
 
 def installed_runtimes():

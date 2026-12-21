@@ -4,7 +4,7 @@ import os
 import re
 import sys
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
 from weakref import WeakValueDictionary
@@ -40,9 +40,14 @@ def model_paths(model, pretrain):
     }
 
 
+def short_pitch_enabled(tier):
+    return tier in ("D", "F", "G") and os.environ.get("VC_HYBRID_SHORT_PITCH", "1") != "0"
+
+
 def tier_shape(name, block, tier):
     """Use the same default context and stage lengths for offline diagnostics."""
-    win = Window(block, history=TIER_HISTORY_MS[tier.upper()] * 48)
+    win = Window(block, history=TIER_HISTORY_MS[tier.upper()] * 48,
+                 short_pitch_tier=tier.upper() if short_pitch_enabled(tier.upper()) else None)
     frames = dict(vec=win.graph_frames, f0=win.pitch_graph_frames, rvc=win.decoder_graph_frames)[name]
     return frames, win.waveform if name == "rvc" and win.waveform < win.decoded else None
 
@@ -139,6 +144,7 @@ class _Graph:
     handle: object
     metadata: dict
     front_key: tuple | None = None
+    pipelines: dict = field(default_factory=dict, compare=False, repr=False)
 
     def bind(self, name, frames):
         info = dict(self.metadata)
@@ -184,13 +190,13 @@ def _stateless(model):
     return all(op.get_type_name() not in unsafe for op in model.get_ordered_ops())
 
 
-def _tail_graph(path, frames, waveform_frames, *, crop_stages=False):
+def _tail_graph(path, frames, waveform_frames, *, crop_stages=False, precise_cuts=None):
     if __package__:
         from .precision import waveform_tail
     else:
         from precision import waveform_tail
     source, _ = cuda_binding.specialize(path, "rvc", frames, input_shapes, True)
-    return waveform_tail(source, waveform_frames, crop_stages=crop_stages)
+    return waveform_tail(source, waveform_frames, crop_stages=crop_stages, precise_cuts=precise_cuts)
 
 
 def _openvino(core, name, path, frames, device, *, half=False, waveform_frames=None, mixed=None):
@@ -546,6 +552,7 @@ class Runtime:
         if mix and (devices or fallback):
             raise ValueError("Explicit Hybrid routes cannot use fallback or device overrides")
         self.paths = model_paths(model, pretrain)
+        self.rtx_model = None
         self.profile = profile
         variant = os.environ.get("VC_HYBRID_VARIANT", "")
         self.torch_cuda = variant == "torch-cuda" or (
@@ -595,6 +602,7 @@ class Runtime:
         self.ov_mixed = {k: level for k, level in PRECISION.get("cuda-all-" + (self.tier or ""), {}).items()
                          if k in self.ov_half and k in ("rvc", "f0")}
         self.history = DECODER_HISTORY
+        tier = self.tier.upper() if self.tier else None
         if self.tier:
             self.history = TIER_HISTORY_MS[self.tier.upper()] * 48
         elif (not devices and not fallback and self.route == PROFILES["cuda-all"]
@@ -604,6 +612,8 @@ class Runtime:
                          if stages == self.transforms), "A" if self.ultra else None)
             if tier:
                 self.history = TIER_HISTORY_MS[tier] * 48
+        self.index_tier = tier
+        self.short_pitch_tier = tier if short_pitch_enabled(tier) else None
         self.cuda_dll_dir = cuda_dll_dir or os.environ.get("HYBRID_CUDA_DLL_DIR")
         self.parallel = os.environ.get("VC_HYBRID_PARALLEL", "") if profile == "cuda-vec" else ""
         if "VC_HYBRID_POLICY" in os.environ and (mix or profile in ROUTES) and profile != "cpu":
@@ -615,6 +625,12 @@ class Runtime:
 
     def close(self):
         release_cuda = self.torch_cuda and bool(getattr(self, "_sessions", None))
+        if release_cuda:
+            vec = self._sessions.get("vec")
+            if getattr(vec, "pipeline", False):
+                vec.lanes.discard(self)
+        self._pipeline = None
+        self._pipeline_failed = False
         self._sessions = {}
         self._features = None
         self._pitch = None
@@ -684,7 +700,23 @@ class Runtime:
     def _torch_strict(self, name):
         return self.ultra or (name == "f0" and self.mixed_pitch)
 
-    def _key(self, name, path, frames):
+    def _rtx_level(self, name):
+        # Share the original E feature plan and FP32 pitch on E/D.
+        return self.transforms.get(name) if name in ("rvc", "f0") else None
+
+    def _key(self, name, path, frames, *, rtx_source=None):
+        if self.rtx_model is not None and (name != "rvc" or path == self.paths["rvc"] or rtx_source is not None):
+            if __package__:
+                from . import rtx
+            else:
+                import rtx
+            source = (rtx_source or self.rtx_model) if name == "rvc" else path
+            tail = self._waveform if name == "rvc" else None
+            level = self._rtx_level(name)
+            return (*_graph_key(name, "CUDA", source, frames, None, self.device_ids[name]),
+                    "tensorrt-rtx", tail, level, rtx.trim_residuals(tail), rtx.precise_cuts(tail, level),
+                    rtx.resident_enabled(name), rtx.pipeline_enabled(self._waveform),
+                    _graph_key(name, "CUDA", path, frames, None, self.device_ids[name]) if name == "rvc" else None)
         precision = self._precision(name)
         key = _graph_key(name, self.devices[name], path, frames, precision, self.device_ids.get(name),
                          ultra=self.ultra)
@@ -707,7 +739,7 @@ class Runtime:
                 and all(name in self._graphs
                         and self._graphs[name].metadata.get("stateless") is True for name in OUTPUTS))
 
-    def fork(self, model=None, *, separate_cuda=False, vec=None):
+    def fork(self, model=None, *, separate_cuda=False, vec=None, rtx_model=None):
         """Admission is serialized by the transport, independently of lane inference."""
         if (not self.can_share or (self.parallel == "streams" and model is not None)
                 or (separate_cuda and self.parallel != "streams")):
@@ -719,6 +751,12 @@ class Runtime:
         child._waveform = self._waveform
         child.pitch_frames = self.pitch_frames
         child.paths["vec"] = vec or self.paths["vec"]
+        if self.rtx_model is not None:
+            if (model is not None and rtx_model is None) or vec is not None:
+                # A different checkpoint must never inherit this voice's decoder.
+                child.configure(self.frames, self.decoder_frames, self.pitch_frames, self._waveform)
+                return child
+            child.rtx_model = rtx_model or self.rtx_model
         for name in OUTPUTS:
             graph = self._graphs[name]
             frames = self._stage_frames(name, self.frames)
@@ -753,10 +791,14 @@ class Runtime:
             child._stages[name] = dict(info, init_ms=1000 * (perf_counter() - start), runs=0, reused=True)
         if separate_cuda:
             child._load(self.frames, {"vec": "CUDA", "rvc": "CUDA"})
+        elif self.rtx_model is not None and model is None:
+            child._pipeline = self._pipeline
         child.frames = self.frames
         decoder = child.decoder()
         if not child.can_share or "noise" not in decoder.metadata["inputs"]:
             raise ValueError("Decoder requires stateless graphs and external sources")
+        if child.rtx_model is not None and child._sessions["vec"].pipeline:
+            child._sessions["vec"].lanes.add(child)
         return child
 
     def remember_decoder(self, child):
@@ -764,8 +806,8 @@ class Runtime:
         if decoder is not self.decoder():
             self._decoders[decoder.key] = decoder
 
-    def cached_decoder(self, model):
-        return self._decoders.get(self._key("rvc", model, self.decoder_frames))
+    def cached_decoder(self, model, *, rtx_source=None):
+        return self._decoders.get(self._key("rvc", model, self.decoder_frames, rtx_source=rtx_source))
 
     def _stage_frames(self, name, front_frames):
         return {"rvc": self.decoder_frames, "f0": self.pitch_frames}.get(name, front_frames)
@@ -796,6 +838,18 @@ class Runtime:
                 target["waveform_frames"] = self._waveform
             if hit:
                 run, info = cached.bind(name, frames)
+            elif self.rtx_model is not None:
+                if __package__:
+                    from . import rtx
+                else:
+                    import rtx
+                workspace = getattr(self._sessions.get("vec"), "workspace", None) if name == "rvc" else None
+                run, info = rtx.load_stage(sys.modules[__name__], name,
+                                           self.rtx_model if name == "rvc" else path,
+                                           frames, ordinal, target.get("waveform_frames"), self._rtx_level(name),
+                                           pipeline=rtx.pipeline_enabled(self._waveform), workspace=workspace)
+                if workspace is not None:
+                    info["workspaceShared"] = run.workspace is workspace
             elif self.torch_cuda:
                 if __package__:
                     from . import torch_backend
@@ -949,6 +1003,10 @@ class Runtime:
                 and all(self._stages[k].get("runtime") == "onnxruntime" for k in ("vec", "f0")))
 
     def gpu_pitch(self, feed, window, semitones, state):
+        # The conditioned ORT graph overwrites the entire overlap. Use the
+        # raw RMVPE output for the short-window history policy instead.
+        if window.short_pitch:
+            return None
         pitch, decoder = self._sessions.get("f0"), self._sessions.get("rvc")
         device = self.device_ids.get("f0")
         if (device is None or device != self.device_ids.get("rvc")
@@ -996,6 +1054,16 @@ class Runtime:
                and all(self._stages[k].get("acceleration") == "hip-graph" for k in ("vec", "rvc")))
         if not hip and (device_id is None or self.device_ids.get("rvc") != device_id):
             return None
+        if self.rtx_model is not None:
+            if os.environ.get("VC_HYBRID_RTX_FEATURES", "1") == "0":
+                return None
+            feed = {"audio": audio}
+            self._check_input("vec", feed)
+            if self._features is None:
+                self._features = vec.feature_buffer(self._stages["rvc"]["inputs"]["feats"])
+            result = vec(feed, features=self._features)
+            self._stages["vec"]["runs"] += 1
+            return result
         if self.torch_cuda or hip:
             if not getattr(vec, "device_features", False) or os.environ.get("VC_HYBRID_TORCH_FEATURES", "1") == "0":
                 return None
@@ -1031,10 +1099,67 @@ class Runtime:
 
     def run(self, name, feed):
         self._check_input(name, feed)
-        return self._checked_output(name, self._sessions[name](feed))
+        stage = self._sessions[name]
+        if name == "rvc" and self._parallel_lanes():
+            stage = stage.parallel_decoder()
+        return self._checked_output(name, stage(feed))
+
+    def _parallel_lanes(self):
+        if self.rtx_model is None:
+            return False
+        vec = self._sessions["vec"]
+        return (getattr(vec, "pipeline", False) and len(vec.lanes) > 1
+                and self._sessions["rvc"].workspace is vec.workspace)
+
+    def prepare_pipeline(self, window):
+        if self.rtx_model is None or self._pipeline_failed or not self.parallel_front or self._parallel_lanes():
+            return
+        if self._pipeline is not None and self._pipeline.window == window:
+            return
+        if not all(getattr(self._sessions.get(k), "pipeline", False) for k in OUTPUTS):
+            return
+        if len({self._sessions[k].device for k in OUTPUTS}) != 1:
+            return
+        if __package__:
+            from . import rtx
+        else:
+            import rtx
+        self._pipeline = None
+        try:
+            # A warm decoder can be reused by other lanes. Never bind a
+            # capture to another set of front ends or another fade length.
+            cache = self._graphs["rvc"].pipelines
+            key = self._sessions["vec"], self._sessions["f0"], window
+            self._pipeline = cache.get(key)
+            if self._pipeline is None:
+                self._pipeline = rtx.Pipeline(self._sessions, window)
+                cache.clear()
+                cache[key] = self._pipeline
+        except Exception as exc:
+            self._pipeline_failed = True
+            self._stages["rvc"]["pipelineFallback"] = type(exc).__name__
+
+    def run_pipeline(self, state, options):
+        plan = self._pipeline
+        if not plan or plan.window != state.window or state.anchor_phase is None or self._parallel_lanes():
+            return None
+        try:
+            decoded, raw, level = plan.run(state, options)
+            self._stages["vec"]["runs"] += 1
+            return self._checked_output("rvc", decoded), self._checked_output("f0", raw), level
+        except Exception:
+            # Let Engine reset the failed packet. Never consume the RNG twice.
+            self._graphs["rvc"].pipelines.clear()
+            self._pipeline = None
+            self._pipeline_failed = True
+            raise
 
     def enqueue_pitch(self, feed):
         pitch = self._sessions.get("f0")
+        if self.rtx_model is not None:
+            self._check_input("f0", feed)
+            collect = pitch(feed, defer=True)
+            return lambda: self._checked_output("f0", collect())
         if (not getattr(pitch, "deferred_pitch", False)
                 or not getattr(self._sessions.get("vec"), "device_features", False)):
             return None
@@ -1045,6 +1170,7 @@ class Runtime:
     def info(self):
         devices = dict.fromkeys(stage["device"] for stage in self._stages.values())
         return dict(profile=self.profile, frames=self.frames, device="+".join(devices) or "unloaded",
+                    **({"accelerator": "tensorrt-rtx"} if self.rtx_model is not None else {}),
                     **({"qualityTier": self.tier, "historyLimitMs": self.history // 48} if self.tier else {}),
                     **({"precision": self.profile[-1].upper()} if self.profile in PRECISION else
                        {"precision": "A"} if self.profile == "cuda-all" else {}),

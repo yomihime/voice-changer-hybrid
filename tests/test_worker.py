@@ -88,8 +88,18 @@ class Worker(unittest.TestCase):
                          ("rmvpeThreshold", "-0.1"), ("tran", "25"), ("dstId", "1"), ("rmsMixRate", "nan"), ("passThrough", "true")]:
             with self.assertRaises((KeyError, ValueError)):
                 runtime.update(key, val)
+        with self.assertRaises(ValueError):
+            runtime.update("indexScope", "short")
         runtime.update("modelSlotIndex", "11")
         self.assertEqual(runtime.engine.index, self.root / "11/test.index")
+        self.assertIn("index_scope", runtime.slots[11].metadata["descriptor"]["parameters"])
+        self.assertEqual(runtime.info["indexScope"], "auto")
+        for scope in ("recent", "full", "short"):
+            runtime.update("indexScope", scope)
+            self.assertEqual(runtime.info["indexScope"], scope)
+            self.assertEqual(runtime.options.index_rate, 0)
+        with self.assertRaises(ValueError):
+            runtime.update("indexScope", "invalid")
         epoch = runtime.epoch
         self.assertEqual(runtime.info["volumeMode"], "rms")
         self.assertEqual(runtime.info["rmvpeThreshold"], .03)
@@ -101,7 +111,7 @@ class Worker(unittest.TestCase):
         self.assertEqual(runtime.epoch, epoch)
         self.assertEqual(runtime.frames, 5760)
         self.assertEqual(runtime.options, Options(index_rate=.7, pitch=-12, protect=.1, rms_mix=.5, speaker=1,
-                                                 volume_mode="sqrt", rmvpe_threshold=.1))
+                                                 volume_mode="sqrt", rmvpe_threshold=.1, index_scope="short"))
         self.assertEqual(before, {f: f.read_bytes() for f in self.root.rglob("*") if f.is_file()})
         self.assertEqual({path.name for path in self.data.iterdir()}, {"model_dir", "stored_setting.rvc-hybrid.json"})
         self.assertEqual(self.start().slot, 11)

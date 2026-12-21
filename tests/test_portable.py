@@ -10,6 +10,21 @@ from hybrid.stream import Window
 
 
 class PortableQuality(unittest.TestCase):
+    def test_short_pitch_preserves_other_blocks_and_has_opt_out(self):
+        from hybrid.stream import BLOCKS, CONTEXTS, GRAPH_FRAMES
+        for block in BLOCKS:
+            for extra in CONTEXTS:
+                original = Window(block, extra)
+                win = Window(block, extra, short_pitch_tier="D")
+                expected = 31 if block == 9600 else original.pitch_window
+                self.assertEqual(win.pitch_window, expected)
+                self.assertIn(win.pitch_graph_frames, GRAPH_FRAMES)
+                self.assertEqual((win.decoded, win.phase_anchor, win.full),
+                                 (original.decoded, original.phase_anchor, original.full))
+        with patch.dict(os.environ, VC_HYBRID_SHORT_PITCH="0"):
+            for tier in "dfg":
+                self.assertEqual(runtime.tier_shape("f0", 9600, tier), (26880, None))
+
     def test_history_follows_tier_and_extra(self):
         for route in ("c-c-c", "o-o-o", "v1h-c-v1a", "r-o-r", "n-c-n"):
             for t, cap in zip("aedfg", (9960, 2960, 1600, 800, 400)):
@@ -19,7 +34,8 @@ class PortableQuality(unittest.TestCase):
                 self.assertEqual(r.info()["qualityTier"], t)
                 self.assertEqual(Window(9600, history=r.history).decoded, 20 + min(296, cap // 10))
                 self.assertEqual(runtime.tier_shape("rvc", 9600, t)[1], None if t == "g" else 60)
-                self.assertEqual(runtime.tier_shape("f0", 9600, t), (26880, None))
+                self.assertEqual(r.short_pitch_tier, t.upper() if t in "dfg" else None)
+                self.assertEqual(runtime.tier_shape("f0", 9600, t), (11520 if t in "dfg" else 26880, None))
                 self.assertEqual(runtime.tier_shape("vec", 9600, t), (147840, None))
                 r.close()
             self.assertEqual(runtime.Runtime("voice.onnx", ".", "mix-"+route).history, 19200)

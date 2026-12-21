@@ -71,6 +71,29 @@ class SingleStream(unittest.TestCase):
             self.engine.reset()
             np.testing.assert_array_equal(first, self.engine.process(signal))
 
+    def test_index_scope_only_queries_newest_units(self):
+        units = np.arange(159 * 768, dtype=np.float32).reshape(159, 768)
+        original = units.copy()
+        calls = []
+        def lookup(tail):
+            calls.append(len(tail))
+            return tail + 1
+        self.engine._neighbors = lookup
+        for tier, auto in [(None, 159), ("A", 159), ("E", 42), ("D", 42), ("F", 16), ("G", 16)]:
+            self.sessions.index_tier = tier
+            for scope, size in (("auto", auto), ("full", 159), ("recent", 42), ("short", 16)):
+                actual = self.engine._retrieve(units, Window(9600), scope)
+                self.assertEqual(calls[-1], size)
+                np.testing.assert_array_equal(actual[:-size], units[:-size])
+                np.testing.assert_array_equal(actual[-size:], units[-size:] + 1)
+        self.engine._retrieve(units, Window(48000, overlap=4800), "short")
+        self.assertEqual(calls[-1], 57)
+        self.engine._retrieve(units[:12], Window(1920), "recent")
+        self.assertEqual(calls[-1], 12)
+        np.testing.assert_array_equal(units, original)
+        with self.assertRaises(ValueError):
+            Options(index_scope="unsupported")
+
     def test_phase_and_threshold_across_blocks_and_index(self):
         signal = np.full(9600, 500, np.int16)
         self.engine.process(signal)
@@ -407,6 +430,44 @@ class SingleStream(unittest.TestCase):
             self.engine.process(np.zeros(size, np.int16), Options(extra=extra))
             self.assertEqual(self.sessions.feed["feats"].shape[1], size // HOP + 40)
             self.assertEqual(self.sessions.feed["pitchf"].shape[1], size // HOP + 40)
+
+    def test_short_pitch_revises_only_previous_untransposed_history(self):
+        for tier in ("D", "F", "G"):
+            win = Window(9600, short_pitch_tier=tier)
+            state = Timeline(win, 0)
+            raw = np.full((1, 32), 200, np.float32)
+            state.push(np.zeros(win.block, np.int16))
+            state.update_pitch(raw, 12)
+            np.testing.assert_array_equal(state.pitch[-32:], 200)
+            state.push(np.zeros(win.block, np.int16))
+            raw.fill(210)
+            raw[0, 3:5] = [0, 420]
+            before = raw.copy()
+            result = state.update_pitch(raw, -12)
+            np.testing.assert_array_equal(raw, before)
+            np.testing.assert_allclose(state.pitch[-32:-29], 200 if tier == "D" else 204)
+            np.testing.assert_array_equal(state.pitch[-29:-27], [0, 420])
+            np.testing.assert_array_equal(state.pitch[-23:], 210)
+            np.testing.assert_array_equal(result[-20:], 105)
+
+    def test_reused_noise_matches_seeded_sequence_across_packet_sizes(self):
+        for block in (1920, 9600, 48000):
+            win = Window(block)
+            state = Timeline(win, 37)
+            rng = np.random.default_rng(37)
+            noise = rng.standard_normal((1, 192, win.decoded), dtype=np.float32)
+            excitation = rng.standard_normal((1, win.decoded * HOP, 1), dtype=np.float32)
+            state.advance_noise()
+            scratch = state._noise_block
+            for _ in range(4):
+                noise = np.concatenate((noise[:, :, win.hop:],
+                                        rng.standard_normal((1, 192, win.hop), dtype=np.float32)), 2)
+                excitation = np.concatenate((excitation[:, block:],
+                                             rng.standard_normal((1, block, 1), dtype=np.float32)), 1)
+                state.advance_noise()
+                self.assertIs(scratch, state._noise_block)
+                np.testing.assert_array_equal(state.noise, noise)
+                np.testing.assert_array_equal(state.excitation, excitation)
 
     def test_sola_prefers_center_for_ties_but_follows_unique_match(self):
         win = Window(9600)
