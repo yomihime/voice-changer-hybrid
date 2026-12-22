@@ -98,6 +98,10 @@ class Window:
             raise ValueError("Hybrid requires 40 to 1000 ms in steps of 40 ms at 48 kHz")
 
     @property
+    def local_overlap(self):
+        return self.block >= self.overlap + SEARCH
+
+    @property
     def hop(self):
         return self.block // HOP
 
@@ -162,22 +166,148 @@ def coarse_pitch(hz):
     return np.rint(np.clip(bins, 1, 255)).astype(np.int64)
 
 
-def _envelope(x):
-    frames = x.reshape(-1, HOP)
+def refine_high_pitch(pitch, wave, *, torch=None):
+    """Refine existing stable notes only, before transposition and phase integration.
+
+    Both the staged NumPy path and the captured CUDA graph use a centred
+    40 ms window. Do not invent pitch at note boundaries or pad-edge frames.
+    """
+    p = pitch.reshape(-1)
+    if len(wave) != (len(p) - 1) * 160:
+        raise ValueError("Invalid pitch window")
+    if torch is None:
+        if not np.any(p > 225):
+            return pitch
+        frames = np.lib.stride_tricks.sliding_window_view(np.pad(wave, 320), 640)[::160]
+        window = np.hanning(641)[:-1].astype(np.float32)
+        lags = np.arange(82)
+        rows = np.arange(p.size)
+    else:
+        frames = torch.nn.functional.pad(wave, (320, 320)).unfold(0, 640, 160)
+        window = torch.hann_window(640, device=p.device)
+        lags = torch.arange(82, device=p.device)
+        rows = torch.arange(p.numel(), device=p.device)
+
+    xp = np if torch is None else torch
+
+    def correlation(x):
+        spectrum = xp.fft.rfft(x, n=1024)
+        power = spectrum.real ** 2 + spectrum.imag ** 2
+        return xp.fft.irfft(power, n=1024)[..., :82]
+
+    # Remove the window's own correlation bias. The search is local to
+    # RMVPE's period (±9%), well clear of the adjacent octave.
+    corr = correlation((frames - frames.mean(1)[:, None]) * window)
+    bias = correlation(window)
+    norm = (corr / corr[:, :1].clip(1e-6, None)) * (bias[0] / bias)
+    distance = abs(p[:, None] * lags / 16000 - 1)
+    peaks = (norm > xp.roll(norm, 1, 1)) & (norm >= xp.roll(norm, -1, 1))
+    score = xp.where(peaks & (lags >= 16) & (lags <= 80) & (distance <= .09), norm - .65 * distance, -5.)
+    i = score.argmax(1).clip(1, 80)
+    a, y, c = norm[rows, i - 1], norm[rows, i], norm[rows, i + 1]
+    delta = ((c - a) * .5 / (2 * y - c - a).clip(1e-6, None)).clip(-.5, .5)
+    candidate = 16000 / (i + delta)
+    stable = (abs(xp.roll(p, 1) - p) < p * .095) & (abs(xp.roll(p, -1) - p) < p * .095)
+    valid = stable & (p > 225) & (p <= 900) & (score[rows, i] > .45)
+    valid = valid & (rows >= 3) & (rows < len(p) - 2)
+    weight = ((p - 225) / 125).clip(0, 1)
+    if torch is None:
+        out = np.where(valid, p + .7 * weight * (candidate - p), p).astype(p.dtype)
+    else:
+        out = torch.where(valid, torch.lerp(p, torch.lerp(p, candidate, .7), weight), p)
+    return out.reshape(pitch.shape)
+
+
+def focus_harmonics(wet, pitch):
+    """Suppress subharmonics in raised vowels without extending the packet.
+
+    Use the decoder's actual transposed F0, not the quantised pitch bin.
+    The symmetric taps at +/- one period preserve harmonics and cancel
+    half-frequency energy. The unvoiced and attack frames have zero weight.
+    """
+    if pitch is None or wet.size < 3 * HOP or len(pitch) < wet.size // HOP:
+        return wet
+    hz = pitch[-(wet.size // HOP):]
+    f = hz[1:-1]
+    steady = (abs(hz[:-2] - f) < .1 * f) & (abs(hz[2:] - f) < .1 * f)
+    weight = np.clip((f - 600.) / 240., 0., 1.) * steady
+    if not weight.any():
+        return wet
+
+    # Work only on affected samples. Adjacent taps always fit inside
+    # the two guard frames, even at the lowest eligible frequency.
+    centers = (np.arange(len(hz)) + .5) * HOP
+    ramp = np.interp(np.arange(len(wet)), centers, np.pad(weight, 1))
+    idx = np.flatnonzero(ramp)
+    amount = ramp[idx] * .5
+    period = 48000. / np.maximum(np.interp(idx, centers, hz), 550.)
+    left, right = idx - period, idx + period
+    i, j = left.astype(np.intp), right.astype(np.intp)
+    a, b = left - i, right - j
+    result = wet.copy()
+    for _ in range(3):
+        prev = result[i] + a * (result[i + 1] - result[i])
+        following = result[j] + b * (result[j + 1] - result[j])
+        result[idx] += amount * ((prev + following) * .5 - result[idx])
+
+    # Fade the level correction with the taps as well. A hard change
+    # of gain at a voiced boundary can create a click.
+    before, after = (_envelope(y, True, step=HOP) for y in (wet, result))
+    gain = np.clip(before / np.maximum(after, 1e-4), 1., 2.)
+    gain[after < 1e-4] = 1.
+    result[idx] *= 1. + ramp[idx] * (np.interp(idx, centers, gain) - 1.)
+    return result
+
+
+def _detail_gain(src, dst, ratio, mix):
+    # The user mix controls the slow loudness contour. Track faster
+    # changes more closely, with no change at either slider endpoint.
+    def smooth(x):
+        power = np.pad(x * x, 32, mode="edge")
+        return np.sqrt(np.convolve(power, np.ones(65) / 65, mode="valid"))
+
+    slow = np.clip(smooth(src) / np.maximum(smooth(dst), 1e-4), .25, 4.)
+    detail = np.clip(ratio / slow, .5, 2.)
+    gain = ratio ** (1 - mix) * detail ** (2 * mix * (1 - mix))
+    gain[dst < 1e-4] = np.minimum(1., gain[dst < 1e-4])
+    return np.minimum(4., gain)
+
+
+def limit_peaks(pcm):
+    """A soft knee after the final overlap, before PCM16 quantisation."""
+    mask = np.abs(pcm) > .93
+    if mask.any():
+        samples = pcm[mask]
+        pcm[mask] = np.sign(samples) * (.93 + .065 * np.tanh((abs(samples) - .93) / .065))
+
+
+def _envelope(x, responsive=False, *, step=None):
+    if step is None:
+        step = HOP // 4 if responsive else HOP
+    frames = x.reshape(-1, step)
     power = (frames * frames).mean(axis=1)
+    if responsive and step == HOP // 4:
+        # Five centred powers on the 2.5 ms grid. Preserve the dry/wet clock.
+        return np.sqrt(np.convolve(np.pad(power, 2, mode="edge"), (1., 2., 3., 2., 1.), mode="valid") / 9)
+    if responsive:
+        # Symmetric weights keep the gain on the dry/wet frame centre.
+        return np.sqrt(np.convolve(np.pad(power, 1, mode="edge"), (.25, .5, .25), mode="valid"))
     return np.sqrt(np.convolve(np.pad(power, 2, mode="edge"), np.ones(5) / 5, mode="valid"))
 
 
-def match_level(wet, dry, mix, *, start=0, source=None):
+def match_level(wet, dry, mix, *, start=0, source=None, responsive=False, step=None):
     """Keep the full RMS history but interpolate only the requested samples."""
     if mix == 1:
         return wet[start:]
-    src = _envelope(dry) if source is None else source
-    dst = _envelope(wet)
+    src = _envelope(dry, responsive, step=step) if source is None else source
+    step = len(wet) // len(src) if step is None else step
+    dst = _envelope(wet, responsive, step=step)
     ratio = np.clip(src / np.maximum(dst, 1e-4), 0., 4.)
     ratio[dst < 1e-4] = np.minimum(1., ratio[dst < 1e-4])
-    centers = (np.arange(len(src)) + .5) * HOP
-    gain = np.interp(np.arange(start, len(wet)), centers, ratio ** (1 - mix))
+    centers = (np.arange(len(src)) + .5) * step
+    levels = (_detail_gain(src, dst, ratio, mix)
+              if responsive and step == HOP // 4 and mix != 0 else ratio ** (1 - mix))
+    gain = np.interp(np.arange(start, len(wet)), centers, levels)
     return wet[start:] * gain.astype(np.float32)
 
 
@@ -312,8 +442,13 @@ class _History:
 
 
 class Timeline:
-    def __init__(self, window, seed, waveform_frames=None):
+    def __init__(self, window, seed, waveform_frames=None, *, responsive_rms=False, focused_rms=False):
         self.window = window
+        self.responsive_rms = responsive_rms or (focused_rms and window.local_overlap)
+        # Resolve local attacks at 2.5 ms without moving the 20 ms feature
+        # reference. Keep the smoother 10 ms grid for multi-packet overlaps.
+        self.local_mix = responsive_rms and window.local_overlap
+        self.level_step = HOP // 4 if self.local_mix else HOP
         self.fade = np.sin(np.linspace(0, pi / 2, window.overlap, dtype=np.float32)) ** 2
         self.position = 0
         # Only the envelope, FIR and dry level need 48 kHz samples. Keep the
@@ -431,7 +566,7 @@ class Timeline:
         return self.raw[-size - lag:-lag]
 
     def prepare_level(self, frames):
-        return _envelope(self.reference(frames * HOP))
+        return _envelope(self.reference(frames * HOP), self.responsive_rms, step=self.level_step)
 
     def join(self, decoded, mix, mode="rms", *, source=None, adaptive=False):
         n = self.window.block
@@ -442,8 +577,8 @@ class Timeline:
         if mode == "rms":
             # Samples before the search window affect the envelope but cannot
             # enter the crossfade, this packet or the next packet's tail.
-            wet = match_level(wet, self.reference(decoded.size), mix, source=source,
-                              start=wet.size - n - overlap - SEARCH)
+            wet = match_level(wet, self.reference(decoded.size), mix, source=source, responsive=self.responsive_rms,
+                              step=self.level_step, start=wet.size - n - overlap - SEARCH)
         elif mode == "sqrt":
             end = len(self.raw) - overlap
             dry = self.raw[end - n:end]

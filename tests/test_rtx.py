@@ -34,10 +34,23 @@ class TensorRtx(unittest.TestCase):
             with patch.object(policy, "cuda_available", return_value=False), self.assertRaises(ValueError):
                 policy.Policy("cuda-all")
 
+    @patch.dict(os.environ, VC_HYBRID_ACCEL="graph", VC_HYBRID_VARIANT="")
+    def test_envelope_and_pitch_policy_are_independent_of_gpu_ordinal(self):
+        from hybrid.runtime import Runtime
+        for profile, flags in (("cuda-all", (True, False)), ("cuda-all-e", (False, True)),
+                               ("cuda-all-d", (False, True)), ("cuda-all-f", (False, False)),
+                               ("cuda-all-g", (False, False)), ("cpu", (False, False)),
+                               ("mix-g1a-g1a-g1a-qa", (True, False)),
+                               ("mix-g1e-g1a-g1d-qd", (False, True))):
+            with self.subTest(profile=profile):
+                rt = Runtime("voice.onnx", ".", profile)
+                self.assertEqual((rt.responsive_rms, rt.focused_rms), flags)
+
     def test_pipeline_scope_and_opt_out(self):
         with patch.dict(os.environ, VC_HYBRID_RTX_PIPELINE="1", VC_HYBRID_RTX_FEATURES="1",
                         VC_HYBRID_PARALLEL_FRONT="1"):
             self.assertTrue(rtx.pipeline_enabled(60))
+            self.assertTrue(rtx.pipeline_enabled(40))
             for tail in (None, 44, 56, 64, 140):
                 self.assertFalse(rtx.pipeline_enabled(tail))
             for flag in ("VC_HYBRID_RTX_PIPELINE", "VC_HYBRID_RTX_FEATURES", "VC_HYBRID_PARALLEL_FRONT"):
@@ -65,6 +78,12 @@ class TensorRtx(unittest.TestCase):
             rt._pipeline = None
             rt.prepare_pipeline(win)
             self.assertEqual(build.call_count, 2)
+            self.assertFalse(build.call_args.kwargs["refine"])
+            rt._pipeline = None
+            rt.responsive_rms = True
+            rt.prepare_pipeline(win)
+            self.assertEqual(build.call_count, 3)
+            self.assertTrue(build.call_args.kwargs["refine"])
             build.side_effect = RuntimeError("capture")
             rt.prepare_pipeline(Window(9600, overlap=4800))
             self.assertIsNone(rt._pipeline)
@@ -158,6 +177,27 @@ class TensorRtx(unittest.TestCase):
                                           name=f"/hubert/encoder/layers.{i}/MatMul"))
         with self.assertRaisesRegex(ValueError, "full precision"):
             rtx._compact_encoder(h.make_model(graph).SerializeToString())
+
+    @unittest.skipUnless(os.environ.get("VC_TEST_TORCH_CUDA") == "1", "requires PyTorch CUDA")
+    def test_pitch_refinement_matches_staged_path_in_graph(self):
+        import numpy as np
+        import torch
+        from hybrid.stream import refine_high_pitch
+
+        wave = np.sin(np.arange(63 * 160) * (2 * np.pi * 440 / 16000)).astype(np.float32)
+        p = np.full(64, 450., np.float32)
+        p[20:23] = 0
+        with torch.cuda.stream(torch.cuda.Stream()):
+            x, hz = torch.as_tensor(wave, device="cuda"), torch.as_tensor(p, device="cuda")
+            refine_high_pitch(hz, x, torch=torch)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = refine_high_pitch(hz, x, torch=torch)
+            graph.replay()
+            np.testing.assert_allclose(out.cpu().numpy(), refine_high_pitch(p, wave), atol=.01)
+            hz.zero_()
+            graph.replay()
+            np.testing.assert_array_equal(out.cpu().numpy(), np.zeros_like(p))
 
     @unittest.skipUnless(os.environ.get("VC_TEST_TORCH_CUDA") == "1", "requires PyTorch CUDA")
     def test_feature_transfer_and_failed_lane_recovery(self):
@@ -261,6 +301,121 @@ class TensorRtx(unittest.TestCase):
             os.environ["VC_HYBRID_TRIM_RESIDUALS"] = "0"
             self.assertIsNone(rtx.precise_cuts(60, None))
 
+    def test_default_fusion_only_changes_standard_decoder_windows(self):
+        def key(tail, level):
+            return rtx._plan_key("1.8", "card", "rvc", 147840, tail,
+                                 rtx.trim_residuals(tail, level), level)
+
+        with patch.dict(os.environ, VC_HYBRID_TRIM_RESIDUALS="1"):
+            cases = [(60, "a"), (60, None), (60, "d"), (40, "g")]
+            unchanged = [(60, "g"), (40, "a"), (44, None), (36, "g"), (None, "g")]
+            old = {k: key(*k) for k in cases + unchanged}
+            del os.environ["VC_HYBRID_TRIM_RESIDUALS"]
+            for k in unchanged:
+                self.assertEqual(key(*k), old[k])
+            for k in cases:
+                self.assertNotEqual(key(*k), old[k])
+                self.assertEqual(rtx.sample_cuts(*k), (0, 613, 1348, 2817) if k[0] == 40
+                                 else (240, 3013, 6148, 12417))
+            default = key(40, "g")
+            os.environ["VC_HYBRID_TRIM_RESIDUALS"] = "precise"
+            self.assertIsNone(rtx.sample_cuts(40, "g"))
+            self.assertNotEqual(key(40, "g"), default)
+            self.assertEqual(rtx.precise_cuts(40, "g"), (0, 5, 5, 5))
+            self.assertNotEqual(key(40, "g"), old[40, "g"])
+            self.assertEqual(key(60, "g"), old[60, "g"])
+            os.environ["VC_HYBRID_TRIM_RESIDUALS"] = "0"
+            self.assertEqual(key(40, "g"), old[40, "g"])
+
+    def test_g_query_graph_preserves_keys_values_and_public_tail(self):
+        import numpy as np
+        import onnx
+        from onnx import helper as h, numpy_helper
+
+        nodes = []
+        x = "input"
+        for i in (6, 9, 11):
+            prefix = f"/hubert/encoder/layers.{i}/"
+            attention = prefix + "attention/"
+            nodes.append(h.make_node("Shape", [x], [prefix+"shape"], name=attention+"Shape"))
+            for op in "qkv":
+                nodes.append(h.make_node("MatMul", [x, "weight"], [prefix+op], name=attention+op+"_proj/MatMul"))
+            # Consume K and V along their original sequence axis.
+            nodes.extend([h.make_node("Add", [prefix+"k", prefix+"v"], [prefix+"kv"]),
+                          h.make_node("ReduceMean", [prefix+"kv"], [prefix+"mean"], axes=[1]),
+                          h.make_node("Add", [prefix+"q", prefix+"mean"], [prefix+"context"]),
+                          h.make_node("Add", [x, prefix+"context"], [prefix+"sum"], name=prefix+"Add")])
+            x = prefix+"sum"
+        nodes.append(h.make_node("Add", [x, "weight"], ["unit12"], name=prefix+"final_layer_norm/Add_1"))
+        def port(name):
+            return h.make_tensor_value_info(name, onnx.TensorProto.FLOAT, [1, 165, 1])
+        graph = h.make_graph(nodes, "content", [port("input")], [port("unit12")],
+                             [numpy_helper.from_array(np.ones((1, 1), np.float32), "weight")])
+        m = h.make_model(graph, opset_imports=[h.make_opsetid("", 17)], ir_version=9)
+        graph = onnx.load_from_string(rtx._g_queries(m.SerializeToString())).graph
+        by_name = {node.name: node for node in graph.node}
+        for i in (6, 9, 11):
+            prefix = f"/hubert/encoder/layers.{i}/"
+            q, k, v = [by_name[prefix + f"attention/{p}_proj/MatMul"].input[0] for p in "qkv"]
+            self.assertEqual(k, v)
+            self.assertNotEqual(q, k)
+            self.assertEqual(q, by_name[prefix + "Add"].input[0])
+        constants = {v.name: numpy_helper.to_array(v) for v in graph.initializer}
+        self.assertEqual([constants[f"vc_g_query_{i}_start"].item() for i in (6, 9, 11)], [-96, -56, -31])
+        self.assertEqual(constants["vc_g_pad"].tolist(), [0, 134, 0, 0, 0, 0])
+        self.assertEqual(list(graph.node[-1].output), ["unit12"])
+        m.graph.node[1].op_type = "Add"
+        with self.assertRaisesRegex(ValueError, "attention"):
+            rtx._g_queries(m.SerializeToString())
+
+    def test_g_query_cache_is_scoped_to_exact_content_and_decoder_shapes(self):
+        from hybrid.runtime import Runtime
+
+        with patch.dict(os.environ, VC_HYBRID_ACCEL="graph", VC_HYBRID_VARIANT="torch-rtx-all", clear=True):
+            runtime = Runtime("voice.pth", ".", "cuda-all-g")
+            runtime._waveform, runtime.decoder_frames = 40, 24960
+            vec = runtime.paths["vec"]
+            self.assertEqual(runtime._rtx_level("vec", 147840), "g-query")
+            self.assertNotEqual(rtx._plan_key("1", "gpu", "vec", 147840, None, False, "g-query"),
+                                rtx._plan_key("1", "gpu", "vec", 147840, None, False))
+            for path, length, decoder, tail in ((vec, 483840, 24960, 40), (vec, 147840, 26880, 40),
+                                                (vec, 147840, 24960, None), (Path("custom"), 147840, 24960, 40)):
+                self.assertFalse(rtx.g_queries_enabled(path, length, decoder, tail))
+            for flag in ("VC_HYBRID_G_QUERIES", "VC_HYBRID_RTX_RESIDENT"):
+                with patch.dict(os.environ, {flag: "0"}):
+                    self.assertIsNone(runtime._rtx_level("vec", 147840))
+
+    def test_unsupported_graph_retries_without_the_transform(self):
+        with patch.dict(os.environ, clear=True):
+            with patch.object(rtx, "_load_stage", side_effect=[ValueError(), ("old", {})]) as load:
+                result, info = rtx.load_stage(None, "rvc", Path("voice"), 24960, 0, 40, "g")
+                self.assertEqual((result, info["sampleCropFallback"]), ("old", "ValueError"))
+                self.assertFalse(load.call_args.kwargs["fused"])
+            with patch.object(rtx, "_load_stage", side_effect=[ValueError(), ("full", {})]) as load:
+                result, info = rtx.load_stage(None, "vec", Path("vec"), 147840, 0, None, "g-query")
+                self.assertEqual((result, info["residentFallback"]), ("full", "ValueError"))
+                self.assertIsNone(load.call_args.args[6])
+                self.assertFalse(load.call_args.kwargs["resident"])
+
+    def test_g_cut_stays_outside_interpolation_and_sola(self):
+        import numpy as np
+        from hybrid.stream import HOP, OVERLAPS, Timeline, Window
+
+        rng = np.random.default_rng(27)
+        for overlap in OVERLAPS:
+            w = Window(9600, overlap=overlap, fast_waveform=True)
+            a, b = Timeline(w, 0, w.waveform), Timeline(w, 0, w.waveform)
+            for _ in range(4):
+                pcm = rng.integers(-10000, 10000, size=w.block, dtype=np.int16)
+                a.push(pcm)
+                b.push(pcm)
+                out = rng.normal(0, .05, w.waveform * HOP).astype(np.float32)
+                dirty = out.copy()
+                dirty[:6 * HOP] = 1
+                np.testing.assert_array_equal(a.join(out, .5), b.join(dirty, .5))
+                np.testing.assert_array_equal(a.tail, b.tail)
+                self.assertEqual((a.offset, a.wsola), (b.offset, b.wsola))
+
     def test_affected_prefix_cannot_reach_rms_sola_or_later_packets(self):
         import numpy as np
         from hybrid.stream import HOP, Timeline, Window, decoder_pcm
@@ -299,7 +454,7 @@ class TensorRtx(unittest.TestCase):
             for name in ("vec", "f0", "rvc"):
                 self.assertEqual(ultra._rtx_level(name), "a")
                 self.assertNotEqual(key(name, "a"), key(name, None))
-            for tier, decoder, pitch in (("e", None, None), ("d", "d", None), ("f", "d", "f")):
+            for tier, decoder, pitch in (("e", None, None), ("d", "d", None), ("f", "d", "f"), ("g", "g", "g")):
                 runtime = Runtime("voice.pth", ".", "cuda-all-" + tier)
                 self.assertIsNone(runtime._rtx_level("vec"))
                 self.assertEqual(runtime._rtx_level("rvc"), decoder)
@@ -327,11 +482,23 @@ class TensorRtx(unittest.TestCase):
             rtx._compile(*args, strict=True)
         self.assertEqual(builder.build_serialized_network.call_count, 2)
 
+    def test_short_g_plan_never_inherits_long_residual_cuts(self):
+        from hybrid.runtime import Runtime
+        with patch.dict(os.environ, VC_HYBRID_ACCEL="graph", VC_HYBRID_VARIANT="torch-rtx-all"):
+            for name in ("cuda-all-g", "mix-g1e-g1g-g1d"):
+                stage = Runtime("voice.pth", ".", name)
+                self.assertTrue(stage.fast_waveform)
+                self.assertEqual(stage._rtx_level("rvc"), "g")
+                self.assertFalse(rtx.trim_residuals(60, stage._rtx_level("rvc")))
+            self.assertEqual(Runtime("voice.pth", ".", "mix-g1a-g1a-g1a")._rtx_level("vec"), "a")
+
     def test_windows_standard_presets(self):
         self.assertFalse(rtx.supported("NVIDIA GeForce GTX 1660", (7, 5)))
         self.assertFalse(rtx.supported("NVIDIA GeForce RTX 2080", (7, 5)))
         self.assertFalse(rtx.supported("NVIDIA A100", (8, 0)))
         self.assertTrue(rtx.supported("NVIDIA GeForce RTX 3060", (8, 6)))
+        self.assertTrue(rtx.supported("NVIDIA GeForce RTX Future", (15, 0)))
+        self.assertFalse(rtx.supported("NVIDIA GTX Future", (15, 0)))
         self.assertTrue(rtx.supported("NVIDIA RTX 6000 Ada Generation", (8, 9)))
         config = SimpleNamespace(torch_cuda=True, profile="cuda-all-e", device_ids={"rvc": 0})
         slot = SimpleNamespace(metadata={"f0": True, "samplingRate": 48000})
@@ -340,10 +507,11 @@ class TensorRtx(unittest.TestCase):
         with patch.dict(sys.modules, torch=SimpleNamespace(cuda=cuda)), patch.object(os, "name", "nt"), \
                 patch.dict(os.environ, VC_HYBRID_VARIANT="torch-rtx-all", VC_HYBRID_PITCH_BATCH="0",
                            VC_HYBRID_PHASE64="auto"):
-            for tier in "ag":
-                config.profile = "cuda-all-" + tier
+            for profile in ("cuda-all-a", "mix-g1e-g2g-g1d", "mix-g1e-g1g-g1d-qf"):
+                config.profile = profile
                 self.assertFalse(rtx.eligible(config, "auto", slot))
-            for profile in ("cuda-all", "cuda-all-e", "cuda-all-d", "cuda-all-f"):
+            for profile in ("cuda-all", "cuda-all-e", "cuda-all-d", "cuda-all-f", "cuda-all-g",
+                            "mix-g1a-g1a-g1a", "mix-g1e-g1g-g1d", "mix-g1e-g1g-g1d-qg"):
                 config.profile = profile
                 self.assertTrue(rtx.eligible(config, "auto", slot))
                 for runtime in ("torch", "ort", "ov"):
@@ -441,7 +609,8 @@ class TensorRtx(unittest.TestCase):
                                    enabled=True, compatible=lambda *a, **kw: "torch"))
         transport = SimpleNamespace(runtime=base)
         with patch.dict(os.environ, VC_HYBRID_VARIANT="torch-rtx-cuda"):
-            for profile in ("cuda-all", "cuda-all-e", "cuda-all-d", "cuda-all-f"):
+            for profile in ("cuda-all", "cuda-all-e", "cuda-all-d", "cuda-all-f", "cuda-all-g",
+                            "mix-g1a-g1a-g1a", "mix-g1e-g1g-g1d", "mix-g1e-g1g-g1d-qg"):
                 base.profile = profile
                 self.assertEqual(Transport.route_id(transport, None, base.profile, "auto"), base.profile)
                 self.assertEqual(Transport.route_id(transport, None, base.profile, "torch"), "torch:" + base.profile)

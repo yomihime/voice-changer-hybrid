@@ -1,4 +1,4 @@
-"""TensorRT-RTX acceleration for automatic CUDA A, E, D and F presets on Windows."""
+"""TensorRT-RTX acceleration for all five automatic CUDA presets on Windows."""
 from hashlib import sha256
 from collections import OrderedDict
 from pathlib import Path
@@ -11,11 +11,11 @@ import tempfile
 import numpy as np
 
 if __package__:
-    from .policy import RTX_PROFILES, rtx_cache_value
-    from .stream import preparation
+    from .policy import rtx_preset, rtx_cache_value
+    from .stream import preparation, refine_high_pitch
 else:
-    from policy import RTX_PROFILES, rtx_cache_value
-    from stream import preparation
+    from policy import rtx_preset, rtx_cache_value
+    from stream import preparation, refine_high_pitch
 
 
 def supported(name, capability):
@@ -37,7 +37,7 @@ def eligible(runtime, preference, slot):
             or not os.environ.get("VC_HYBRID_VARIANT", "").startswith("torch-rtx-")
             or os.environ.get("VC_HYBRID_PHASE64") == "1"
             or os.environ.get("VC_HYBRID_PITCH_BATCH") == "1"
-            or runtime.profile not in RTX_PROFILES or not slot.metadata.get("f0")
+            or not rtx_preset(runtime.profile) or not slot.metadata.get("f0")
             or slot.metadata.get("samplingRate") != 48000):
         return False
     import torch
@@ -238,7 +238,7 @@ def _encoder(torch, device, source):
 
 
 def pipeline_enabled(tail):
-    return (tail == 60 and os.environ.get("VC_HYBRID_RTX_PIPELINE", "1") != "0"
+    return (tail in (40, 60) and os.environ.get("VC_HYBRID_RTX_PIPELINE", "1") != "0"
             and os.environ.get("VC_HYBRID_PARALLEL_FRONT") != "0"
             and os.environ.get("VC_HYBRID_RTX_FEATURES") != "0")
 
@@ -414,7 +414,8 @@ _capture_lock = Lock()
 class Pipeline:
     """Capture the three engines together, with all persistent audio state supplied by the caller."""
 
-    def __init__(self, sessions, window):
+    def __init__(self, sessions, window, *, refine=False):
+        self.refine = refine
         self.vec, self.f0, self.dec = (sessions[k] for k in ("vec", "f0", "rvc"))
         v, p, z = self.vec, self.f0, self.dec
         self.window = window
@@ -487,6 +488,10 @@ class Pipeline:
         control = self.control.to(v.device, non_blocking=True)
         self.stream.wait_stream(p.stream)
         raw = p.result[1].flatten()
+        if self.refine:
+            # Return the same unshifted estimates used for the decoder to
+            # the CPU phase anchor and any subsequent indexed packet.
+            raw.copy_(refine_high_pitch(raw, wave.flatten(), torch=torch))
         cur = hist[-raw.numel():]
         if win.short_pitch and win.short_pitch_tier == "D":
             cur[3:].copy_(raw[3:])
@@ -534,6 +539,76 @@ class Pipeline:
             return z.result[0].numpy().copy(), p.result[0].numpy().copy(), level
 
 
+def sample_cuts(tail, level):
+    # Reverse propagation from the first RMS sample, measured on the four
+    # native upsampling grids (12, 120, 240 and 480 positions per 10 ms).
+    if os.environ.get("VC_HYBRID_TRIM_RESIDUALS") is not None:
+        return None
+    if tail == 60 and level in (None, "a", "d"):
+        return (240, 3013, 6148, 12417)
+    if tail == 40 and level == "g":
+        return (0, 613, 1348, 2817)
+    return None
+
+
+def g_queries_enabled(path, frames, decoder_frames, tail):
+    # All sizes refer to the same 48 kHz, 200 ms / 3 s window. Never
+    # populate a full-window decoder from the 31-unit projection.
+    return (frames == 3080 * 48 and decoder_frames == 520 * 48 and tail == 40
+            and path.name == "content_vec_500.onnx" and resident_enabled("vec")
+            and os.environ.get("VC_HYBRID_G_QUERIES", "1") != "0")
+
+
+def _g_queries(source):
+    """G only, 3 s context, 200 ms packet. Keep the public L12 output shape."""
+    import onnx
+    from onnx import helper, numpy_helper
+    if __package__:
+        from . import precision
+    else:
+        import precision
+    model = onnx.load_from_string(source)
+    graph = model.graph
+    nodes = {n.name: n for n in graph.node}
+    if "unit12" not in {v.name for v in graph.output}:
+        raise ValueError("Unknown content encoder")
+    extra = []
+
+    def constant(name, values):
+        graph.initializer.append(numpy_helper.from_array(np.array(values, np.int64), name))
+        return name
+
+    # Q and residual only. Key/value still see the full input of each layer.
+    # Leave shared projection weights and the other profiles' graphs intact.
+    for index, keep in ((6, 96), (9, 56), (11, 31)):
+        prefix = f"/hubert/encoder/layers.{index}/"
+        shape = nodes[prefix + "attention/Shape"]
+        query, key, value = [nodes[prefix + f"attention/{part}_proj/MatMul"] for part in "qkv"]
+        residual = nodes[prefix + "Add"]
+        signal = shape.input[0]
+        if (shape.op_type != "Shape" or residual.op_type != "Add" or residual.input[0] != signal
+                or any(n.op_type != "MatMul" or n.input[0] != signal for n in (query, key, value))):
+            raise ValueError("Unknown HuBERT attention")
+        name = f"vc_g_query_{index}"
+        args = [signal, constant(name + "_start", [-keep]), constant(name + "_end", [2147483647]),
+                constant(name + "_axis", [1])]
+        extra.append(helper.make_node("Slice", args, [name]))
+        for n in (shape, query, residual):
+            n.input[0] = name
+    last = nodes["/hubert/encoder/layers.11/final_layer_norm/Add_1"]
+    if list(last.output) != ["unit12"] or any("unit12" in n.input and n.op_type != "Mul" for n in graph.node):
+        raise ValueError("Unknown HuBERT output")
+    last.output[0] = "vc_g_units"
+    # 60 decoder frames read only the last 31 of 165 content positions.
+    pad = constant("vc_g_pad", [0, 165 - 31, 0, 0, 0, 0])
+    extra.append(helper.make_node("Pad", ["vc_g_units", pad], ["unit12"]))
+    del graph.value_info[:]
+    graph.node.extend(extra)
+    precision._sort(graph, True)
+    onnx.checker.check_model(model)
+    return model.SerializeToString()
+
+
 def _plan_key(version, uuid, name, frames, tail, trim, level=None):
     # Invalidate both the serialized decoder and its JIT cache. Keep the
     # existing HuBERT, RMVPE and untrimmed decoder plans usable.
@@ -542,57 +617,92 @@ def _plan_key(version, uuid, name, frames, tail, trim, level=None):
     cuts = precise_cuts(tail, level) if trim else None
     if cuts:
         key += ("precise-v1", cuts)
+    if name == "rvc" and sample_cuts(tail, level):
+        key += ("sample-fusion-v1", sample_cuts(tail, level))
+    if level == "g-query":
+        return key + ("g-query-v1",)
     if level == "a":
         return key + ("fp32-no-tf32-v1",)
     return key + ("mixed-v1", level) if level else key
 
 
-def trim_residuals(tail):
-    return bool(tail) and os.environ.get("VC_HYBRID_TRIM_RESIDUALS", "1") != "0"
+def trim_residuals(tail, level=None):
+    if level == "g":
+        return precise_cuts(tail, level) is not None
+    return bool(tail) and os.environ.get("VC_HYBRID_TRIM_RESIDUALS") != "0"
 
 
 def precise_cuts(tail, level):
     # 200 ms blocks only. Changing the second upsampler's width in mixed
     # precision perturbs rounding enough to flip near-tied SOLA decisions.
-    if tail == 60 and os.environ.get("VC_HYBRID_TRIM_RESIDUALS") == "precise":
+    mode = os.environ.get("VC_HYBRID_TRIM_RESIDUALS")
+    if mode not in (None, "precise"):
+        return None
+    # Legacy whole-frame cuts remain available for comparison.
+    if tail == 40 and level == "g" and mode == "precise":
+        return (0, 5, 5, 5)
+    if tail == 60:
         if level in (None, "a"):
             return (20, 25, 25, 25)
-        if level == "d":
+        if level == "d" and mode == "precise":
             return (20, 22, 25, 25)
     return None
 
 
-def stage_source(api, name, path, frames, tail, level):
-    source = (api._tail_graph(path, frames, tail, crop_stages=trim_residuals(tail),
-                              precise_cuts=precise_cuts(tail, level)) if tail else path.read_bytes())
+def stage_source(api, name, path, frames, tail, level, *, fused=True):
+    cuts = sample_cuts(tail, level) if fused and name == "rvc" else None
+    if cuts:
+        if __package__:
+            from . import precision
+        else:
+            import precision
+        data = api._tail_graph(path, frames, tail, fast=level == "g")
+        source = precision.fused_tail(data, tail, cuts)
+    else:
+        source = (api._tail_graph(path, frames, tail, crop_stages=trim_residuals(tail, level), fast=level == "g",
+                                  precise_cuts=precise_cuts(tail, level)) if tail else path.read_bytes())
+    if level == "g-query" and name == "vec":
+        return _g_queries(source)
     if not level or level == "a":
         return source
     if __package__:
         from . import precision
     else:
         import precision
-    if (name, level) == ("rvc", "d"):
+    if name == "rvc" and level in ("d", "g"):
         return precision.rtx_decoder(source)
-    if (name, level) == ("f0", "f"):
+    if name == "f0" and level in ("f", "g"):
         return precision.convert(source, name, level)
     raise ValueError("Unsupported TensorRT-RTX transformation")
 
 
 def load_stage(api, name, path, frames, ordinal, tail, level=None, *, pipeline=False, workspace=None):
     args = api, name, path, frames, ordinal, tail, level, pipeline, workspace
+    if name == "rvc" and sample_cuts(tail, level):
+        try:
+            return _load_stage(*args, resident=False)
+        except Exception as exc:
+            reason = type(exc).__name__
+        stage, info = _load_stage(*args, resident=False, fused=False)
+        info["sampleCropFallback"] = reason
+        return stage, info
     if resident_enabled(name):
         try:
             return _load_stage(*args, resident=True)
         except Exception as exc:
             # Drop failed contexts and their traceback before the full-size retry.
             reason = type(exc).__name__
+        if level == "g-query":
+            # A different encoder export or a failed build must never feed
+            # padded features to a graph expecting full history.
+            args = api, name, path, frames, ordinal, tail, None, pipeline, workspace
         stage, info = _load_stage(*args, resident=False)
         info["residentFallback"] = reason
         return stage, info
     return _load_stage(*args, resident=False)
 
 
-def _load_stage(api, name, path, frames, ordinal, tail, level, pipeline, workspace, *, resident):
+def _load_stage(api, name, path, frames, ordinal, tail, level, pipeline, workspace, *, resident, fused=True):
     import torch
     import tensorrt_rtx_bindings as trt
     ports = {"vec": {"audio"}, "f0": {"waveform", "threshold"},
@@ -603,8 +713,10 @@ def _load_stage(api, name, path, frames, ordinal, tail, level, pipeline, workspa
     folder = os.environ.get("VC_HYBRID_RTX_CACHE")
     with torch.cuda.device(device):
         props = torch.cuda.get_device_properties(device)
-        trim = trim_residuals(tail)
+        trim = trim_residuals(tail, level)
         key = _plan_key(trt.__version__, props.uuid, name, frames, tail, trim, level)
+        if not fused:
+            key += ("unfused",)
         digest = sha256(repr(key).encode())
         encoder = None
         if resident:
@@ -631,10 +743,10 @@ def _load_stage(api, name, path, frames, ordinal, tail, level, pipeline, workspa
                 pass
         if not stage:
             if encoder:
-                source = encoder.graph
+                source = _g_queries(encoder.graph) if level == "g-query" else encoder.graph
                 bindings = {**shapes, **{k: tuple(v.shape) for k, v in encoder.views.items()}}
             else:
-                source = stage_source(api, name, path, frames, tail, level)
+                source = stage_source(api, name, path, frames, tail, level, fused=fused)
                 bindings = shapes
             preparation.step("compile", name)
             plan = _compile(trt, logger, source, bindings, api.OUTPUTS[name], strict=level == "a")
@@ -644,6 +756,9 @@ def _load_stage(api, name, path, frames, ordinal, tail, level, pipeline, workspa
             _store(target, plan)
     return stage, dict(device="CUDA", runtime="tensorrt-rtx", acceleration="graph", stateless=True,
                        version=trt.__version__, inputs=shapes, runtimeCacheHit=stage.hit,
-                       graphPrecision=level or "a", disableTF32=level == "a",
+                       graphPrecision="a" if level == "g-query" else level or "a", disableTF32=level == "a",
+                       **({"contentQueryLengths": [96, 56, 31]} if level == "g-query" else {}),
+                       **({"sampleCuts": list(sample_cuts(tail, level))}
+                          if fused and name == "rvc" and sample_cuts(tail, level) else {}),
                        **({"residentWeightBytes": encoder.nbytes} if encoder else {}),
                        **({"waveformFrames": tail} if tail else {}))

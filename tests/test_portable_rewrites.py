@@ -16,15 +16,52 @@ class Scheduling(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             rt = runtime.Runtime("model.onnx", ".")
             rt._stages = {k: dict(device="CPU", runtime="openvino") for k in ("vec", "f0")}
-            with patch.object(os, "cpu_count", return_value=12):
+            with patch.object(runtime, "_available_cpus", return_value=12), patch.object(os, "cpu_count", return_value=12):
                 self.assertEqual([runtime._cpu_threads(k) for k in ("vec", "f0", "rvc")], [6, 4, 6])
                 self.assertTrue(rt.parallel_front)
-            with patch.object(os, "cpu_count", return_value=4):
+            with patch.object(runtime, "_available_cpus", return_value=4):
                 self.assertFalse(rt.parallel_front)
                 rt._stages["vec"]["device"] = "GPU.0"
                 self.assertTrue(rt.parallel_front)
                 os.environ["VC_HYBRID_PARALLEL_FRONT"] = "0"
                 self.assertFalse(rt.parallel_front)
+
+    def test_cpu_affinity_limits_pools_and_parallel_front(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(runtime, "_available_cpus", return_value=2):
+            rt = runtime.Runtime("model.onnx", ".")
+            rt._stages = {k: dict(device="CPU", runtime="openvino") for k in ("vec", "f0")}
+            self.assertEqual([runtime._cpu_threads(k) for k in ("vec", "f0", "rvc")], [2, 2, 2])
+            self.assertFalse(rt.parallel_front)
+            os.environ["VC_HYBRID_PARALLEL_FRONT"] = "1"
+            self.assertTrue(rt.parallel_front)
+
+    def test_six_core_mask_preserves_decoder_capacity(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(os, "cpu_count", return_value=20), \
+                patch.object(runtime, "_available_cpus", return_value=6):
+            rt = runtime.Runtime("model.onnx", ".")
+            rt._stages = {k: dict(device="CPU", runtime="openvino") for k in ("vec", "f0")}
+            self.assertTrue(rt.parallel_front)
+            self.assertEqual(runtime._cpu_threads("rvc"), 6)
+
+    def test_only_ultra_enables_responsive_rms(self):
+        for tier in "aedfg":
+            rt = runtime.Runtime("model.onnx", ".", "mix-c-c-c-q" + tier)
+            self.assertEqual(rt.responsive_rms, tier == "a")
+
+    def test_local_decoder_trim_requires_full_guard_region(self):
+        from hybrid.stream import Window
+        with patch.dict(os.environ, {}, clear=True):
+            rt = runtime.Runtime("model.onnx", ".", "mix-c-c-c-qg")
+            rt.paths = dict.fromkeys(rt.paths, Path(__file__))
+            with patch.object(rt, "_load"):
+                for extra in (3000, 320, 160, 480):
+                    w = Window(9600, extra=extra * 48, history=rt.history)
+                    self.assertEqual(w.waveform, w.decoded)
+                    rt.configure(w.graph_frames, w.decoder_graph_frames, w.pitch_graph_frames, w.waveform)
+                    self.assertEqual(rt._waveform, 60 if extra >= 480 else None)
+                os.environ["VC_HYBRID_TRIM_RESIDUALS"] = "0"
+                rt.configure(w.graph_frames, w.decoder_graph_frames, w.pitch_graph_frames, w.waveform)
+                self.assertIsNone(rt._waveform)
 
     def test_npu_identity_is_shape_specific(self):
         with tempfile.TemporaryDirectory() as root:

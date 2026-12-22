@@ -10,8 +10,10 @@ from weakref import WeakValueDictionary
 import numpy as np
 
 if __package__:
+    from .stream import refine_high_pitch, focus_harmonics, limit_peaks
     from .stream import Window, Timeline, coarse_pitch, decoder_pcm, CONTEXT, OVERLAP, CONTEXTS, OVERLAPS, DECODER_HISTORY, HOP, SEARCH
 else:
+    from stream import refine_high_pitch, focus_harmonics, limit_peaks
     from stream import Window, Timeline, coarse_pitch, decoder_pcm, CONTEXT, OVERLAP, CONTEXTS, OVERLAPS, DECODER_HISTORY, HOP, SEARCH
 
 
@@ -122,7 +124,8 @@ class Engine:
         self._window = None
         self._worker = None
         self.idle_skip = os.environ.get("VC_HYBRID_IDLE_SKIP", "1") != "0"
-        self.adaptive_fade = os.environ.get("VC_HYBRID_ADAPTIVE_FADE") == "1"
+        fade = os.environ.get("VC_HYBRID_ADAPTIVE_FADE")
+        self.adaptive_fade = None if fade is None else fade == "1"
         self.octave_guard = os.environ.get("VC_HYBRID_OCTAVE_GUARD") == "1"
         self.adaptive_index = os.environ.get("VC_HYBRID_ADAPTIVE_INDEX") == "1"
         self._can_rest = False
@@ -288,6 +291,8 @@ class Engine:
     def _finish_pitch(self, state, feed, options, raw):
         if self.octave_guard:
             raw, self._corrections = _correct_octaves(raw, feed["waveform"][0])
+        if state.local_mix:
+            raw = refine_high_pitch(raw, feed["waveform"][0])
         return state.update_pitch(raw, options.pitch)
 
     def _analyze_pitch(self, state, win, options):
@@ -325,7 +330,9 @@ class Engine:
             self._window = win
         generated = getattr(self.runtime, "waveform_frames", None) or win.decoded
         if self.timeline is None:
-            self.timeline = Timeline(win, self.seed, generated)
+            self.timeline = Timeline(win, self.seed, generated,
+                                     responsive_rms=getattr(self.runtime, "responsive_rms", False),
+                                     focused_rms=getattr(self.runtime, "focused_rms", False))
         state = self.timeline
         state.push(pcm)
         # This is exactly the mask used to silence the decoder below. Never
@@ -468,9 +475,16 @@ class Engine:
     def _finish(self, options, decoded, start, inferred, timings, hz, gpu_pitch, *, level=None,
                 parallel=False, resident=None, tail=None, packed=None, idle="active"):
         state, win = self.timeline, self._window
-        wet = state.join(decoded, options.rms_mix, options.volume_mode, source=level, adaptive=self.adaptive_fade)
+        # Only shorten the mixing ramp. Never advance the stream clock or
+        # commit part of the next packet before we have heard its attack.
+        adaptive = state.local_mix if self.adaptive_fade is None else self.adaptive_fade
+        if state.local_mix and options.pitch > 0 and gpu_pitch is None:
+            decoded = focus_harmonics(decoded, hz)
+        wet = state.join(decoded, options.rms_mix, options.volume_mode, source=level, adaptive=adaptive)
         if not np.isfinite(wet).all():
             raise ValueError("Invalid output")
+        if state.local_mix and options.volume_mode == "rms" and 0 < options.rms_mix < 1:
+            limit_peaks(wet)
         pcm_out = np.clip(np.rint(wet * 32768.), -32768, 32767).astype(np.int16)
         end = perf_counter()
         timings.update(output=end - inferred, total=end - start)

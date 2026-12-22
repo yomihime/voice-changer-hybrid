@@ -1,4 +1,4 @@
-# Hybrid 1.19.0-rc.1
+# Hybrid 1.19.0-rc.2
 
 [日本語](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md)
 
@@ -16,7 +16,7 @@ Check out this repository as `hybrid` under a matching Windows x64 Voice Changer
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m unittest discover -s hybrid/tests
-.\.venv\Scripts\python.exe -B hybrid/build.py dist/hybrid-1.19.0-rc.1
+.\.venv\Scripts\python.exe -B hybrid/build.py dist/hybrid-1.19.0-rc.2
 ```
 
 ### TensorRT-RTX · Windows x64
@@ -140,6 +140,12 @@ RVC quality presets decode up to the extra inference time minus 40 ms, subject t
 
 Compatible RVC v2 graphs run the final waveform convolutions on the current block and up to 400 ms of history. Ultra Performance G on PyTorch CUDA limits this history to 200 ms. For a 200 ms block, F generates up to 600 ms of audio and G up to 400 ms. Pitch and phase retain their original windows. `stream.waveformFrames` counts 10 ms frames. Unrecognized layouts retain full synthesis.
 
+RVC の A では、音高列を取り出せる経路で安定した有声音の周期を自己相関で補正します。移調で 600 Hz を超えると、前後の周期を使って半分の周波数の成分を抑えます。RMS は 2.5 ms ごとの変化と緩やかな音量の動きを分けて扱います。E・D では 10 ms 間隔のまま中央に重みを置きます。ブロックがクロスフェードと探索幅の合計より短いときは従来の処理を使います。
+
+在能读取音高序列的路径上，RVC 的 A 档用自相关微调稳定有声段的周期。升调后超过 600 Hz 时，利用前后周期抑制半频成分。RMS 分别跟踪 2.5 ms 间隔的快速变化和缓慢的音量起伏。E、D 保持 10 ms 间隔，增加中心权重。分块短于淡化与搜索宽度之和时沿用原处理。
+
+On paths with an accessible pitch track, RVC preset A refines stable voiced periods using autocorrelation. Above 600 Hz after an upward pitch shift, adjacent periods help attenuate subharmonics. RMS tracks fast changes at 2.5 ms intervals separately from slower level changes. E and D retain a 10 ms grid with more weight at the center. Blocks shorter than the fade plus the search interval keep the previous processing.
+
 外部から位相を指定できるモデルでは、重なり区間の中央付近で発振器の位相を合わせます。SOLA は通常どおり波形を照合します。クロスフェードが 60 ms 以上で、両側が十分に静かでピークも低い場合は、探索範囲の中央に戻します。
 
 对于可传入初始相位的模型，发振器在交叉淡化中心附近对齐相位。SOLA 继续按波形匹配，只有在淡化长度至少 60 ms 且两侧能量和峰值都很低时，才回到搜索区间中点。
@@ -254,7 +260,9 @@ python -m hybrid.tests.benchmark_wake voice.hybrid.onnx pretrain speech.wav --bl
 | `VC_HYBRID_IDLE_SKIP=0` | 無音でも全段を実行 | 静音也完整推理 | Run all stages during digital silence |
 | `VC_HYBRID_TRIM_RESIDUALS=0` | TensorRT-RTX・OpenVINO CPU/GPU・ORT CPU で段ごとの短縮を無効化 | 关闭 TensorRT-RTX、OpenVINO CPU/GPU 和 ORT CPU 的分层裁剪 | Disable progressive trimming on TensorRT-RTX, OpenVINO CPU/GPU and ORT CPU |
 | `VC_HYBRID_RTX_RESIDENT=0` | TensorRT-RTX の HuBERT 重み共有を無効にします。通常は FP16 で正確に保持できる場合だけ GPU に常駐させ、演算前に FP32 に戻します | 禁用 TensorRT-RTX 的 HuBERT 权重共享。默认仅在权重可精确表示时以 FP16 常驻显存，计算前恢复 FP32 | Disable shared TensorRT-RTX HuBERT weights. By default, exactly representable weights stay on the GPU as FP16 and are cast back to FP32 before use |
-| `VC_HYBRID_TRIM_RESIDUALS=precise` | TensorRT-RTX の 48 kHz・200 ms で畳み込みの範囲をさらに短縮。未設定で標準に戻る | TensorRT-RTX 在 48 kHz、200 ms 下进一步裁剪卷积，取消设置恢复常规范围 | Trim additional convolutions on TensorRT-RTX at 48 kHz with 200 ms blocks. Unset to restore the default |
+| `VC_HYBRID_TRIM_RESIDUALS=1` | 対応する TensorRT-RTX の 48 kHz・200 ms では、全 5 段階で畳み込みの境界に合わせて波形を短縮します。1 で従来の方式に戻せます | TensorRT-RTX 支持的 48 kHz、200 ms 视图默认在五档融合卷积裁剪。设为 1 恢复常规路径 | Supported 48 kHz, 200 ms TensorRT-RTX decoders fuse the crop into the convolutions across all five tiers. Use 1 for the previous standard path |
+| `VC_HYBRID_TRIM_RESIDUALS=precise` | フレーム単位の短縮に戻す | 回到按整帧裁剪 | Use the older whole-frame cuts |
+| `VC_HYBRID_G_QUERIES=0` | 最速 G で HuBERT の全区間を計算します。標準の常駐モデル・200 ms・追加 3 秒では通常、第 7・10・12 層の出力位置を 96・56・31 に絞ります。声の立ち上がりが変わることがあります | 让 G 恢复完整内容计算。默认常驻嵌入器、200 ms 分块、3 秒历史下，第 7、10、12 层分别保留 96、56、31 个位置，可能改变起音 | Restore full HuBERT context in G. With the standard resident encoder, 200 ms blocks and 3 s history, layers 7, 10 and 12 keep 96, 56 and 31 query positions. Speech onsets may change |
 | `VC_HYBRID_OCTAVE_GUARD=1` | 原音の周期で孤立したオクターブ差を検査 | 用原声周期检查孤立八度跳变 | Check isolated octave jumps against input periodicity |
 | `VC_HYBRID_ADAPTIVE_INDEX=1` | L2 検索の混合率を距離で調整 | 按 L2 距离降低索引混合率 | Attenuate the L2 index mix on weak matches |
 | `VC_HYBRID_ADAPTIVE_FADE=1` | 周期フェードを試す | 实验性周期淡化 | Try a period-aligned fade inside the selected overlap |
@@ -274,7 +282,7 @@ python -m hybrid.ov_gpu --clear-cache
 ### 別の場所から · 独立检出 · Separate checkout
 
 ```powershell
-python build.py dist/hybrid-1.19.0-rc.1 --host E:\src\voice-changer
+python build.py dist/hybrid-1.19.0-rc.2 --host E:\src\voice-changer
 ```
 
-`VERSION` → `rvc-hybrid-engine-1.19.0-rc.1-windows-x64-cpu.zip` + `SHA256SUMS`
+`VERSION` → `rvc-hybrid-engine-1.19.0-rc.2-windows-x64-cpu.zip` + `SHA256SUMS`

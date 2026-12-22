@@ -90,7 +90,8 @@ class ParallelTests(unittest.TestCase):
     def test_cpu_route_and_overrides(self):
         rt = runtime.Runtime("voice.pth", ".", "cpu")
         rt._stages.update({k: dict(device="CPU", runtime="onnxruntime") for k in ("vec", "f0")})
-        with patch.dict(os.environ, VC_HYBRID_PARALLEL_FRONT=""), patch.object(os, "cpu_count") as count:
+        with patch.dict(os.environ, VC_HYBRID_PARALLEL_FRONT=""), patch.object(os, "cpu_count") as count, \
+                patch.object(runtime, "_available_cpus", side_effect=count):
             count.return_value = 4
             self.assertFalse(rt.parallel_front)
             count.return_value = 8

@@ -162,7 +162,7 @@ def _flow_tail(graph, frames, total):
     graph.node.extend(nodes)
 
 
-def _trim_residuals(graph, frames, hop, *, precise_cuts=None):
+def _trim_residuals(graph, frames, hop, *, precise_cuts=None, fast=False, sample_cuts=None):
     """Trim the left side of the four upsampling stages on the original time grid."""
     if (graph.output[0].name != "audio" or len(graph.output[0].type.tensor_type.shape.dim) != 1
             or any("audio" in n.input for n in graph.node)):
@@ -173,7 +173,10 @@ def _trim_residuals(graph, frames, hop, *, precise_cuts=None):
     scales = (hop // 40, hop // 4, hop // 2, hop)
     # Coalesce the per-layer cuts at the four upsamplers, keeping the
     # residual additions on the same grid. Recheck every convolution.
-    cuts = precise_cuts or (16, 22, 22, 22)
+    cuts = sample_cuts or tuple(c * scale for c, scale in zip(precise_cuts or (16, 22, 22, 22), scales))
+    precise = bool(precise_cuts or sample_cuts)
+    # G already runs a short generator. Compare against that same generator,
+    # tracking only samples affected by newly inserted slices.
     margin = {"/Mul_3_output_0": 0, "/dec/Transpose_output_0": 0}
     constants = []
 
@@ -196,25 +199,25 @@ def _trim_residuals(graph, frames, hop, *, precise_cuts=None):
                     or inputs != [f"/dec/Slice{suffix}_output_0", f"/dec/noise_convs.{i}/Conv_output_0"]):
                 return False
             seen.append(i)
-            width = max(width, cuts[i] * scales[i])
+            width = max(width, cuts[i])
             node = onnx.NodeProto()
             node.CopyFrom(original)
             for j, x in enumerate(inputs):
-                if j == 0 and i and cuts[i] == cuts[i - 1]:
+                if not cuts[i] or (j == 0 and i and cuts[i] * scales[i-1] == cuts[i-1] * scales[i]):
                     continue
                 name = f"vc_residual_{i}_{j}"
-                args = [x, constant(name + "_start", [-(frames - cuts[i]) * scales[i]]),
+                args = [x, constant(name + "_start", [cuts[i] - frames * scales[i]]),
                         constant(name + "_end", [2147483647]), constant(name + "_axis", [2])]
                 nodes.append(helper.make_node("Slice", args, [name]))
                 node.input[j] = name
-        elif node.op_type in ("ConvTranspose", "Conv"):
+        elif node.op_type in ("ConvTranspose", "Conv") and (width or not fast):
             attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
             stride, = attrs.get("strides", [1])
             left = attrs.get("pads", [0])[0]
             if node.op_type == "ConvTranspose":
                 radius = attrs.get("dilations", [1])[0] * (attrs["kernel_shape"][0] - 1)
                 # width is exclusive. The last affected input is width - 1.
-                if precise_cuts:
+                if precise:
                     width = (width - 1) * stride + radius - left + 1
                 else:
                     width = width * stride + radius - left
@@ -225,7 +228,8 @@ def _trim_residuals(graph, frames, hop, *, precise_cuts=None):
     # 48 kHz direct output, 600 ms window: the earliest candidate is
     # 600 - 200 - 100 - 12 = 288 ms. RMS interpolates from the 285 ms
     # center, whose five-frame window begins at 260 ms.
-    limit = (26 if precise_cuts else 25) * hop
+    # G uses 200 ms less history. Its earliest required RMS sample is 60 ms.
+    limit = (6 if fast else 26 if precise else 25) * hop
     if len(seen) != 4 or margin.get("audio", limit + 1) > limit:
         return False
     # The streaming ABI returns the original length. Only the discarded
@@ -233,7 +237,7 @@ def _trim_residuals(graph, frames, hop, *, precise_cuts=None):
     for n in nodes:
         if "audio" in n.output:
             n.output[0] = "vc_residual_audio"
-    pad = constant("vc_residual_pad", [cuts[-1] * hop, 0])
+    pad = constant("vc_residual_pad", [cuts[-1], 0])
     nodes.append(helper.make_node("Pad", ["vc_residual_audio", pad], ["audio"]))
     del graph.node[:]
     graph.node.extend(constants)
@@ -241,7 +245,85 @@ def _trim_residuals(graph, frames, hop, *, precise_cuts=None):
     return True
 
 
-def waveform_tail(data: bytes, frames: int, *, crop_flow=True, crop_stages=False, precise_cuts=None) -> bytes:
+def fused_tail(data, frames, cuts):
+    """Fold validated 48 kHz residual trims into the two branches of each upsampler."""
+    model = onnx.load_from_string(data)
+    graph = model.graph
+    if (frames not in (40, 60) or graph.output[0].type.tensor_type.shape.dim[0].dim_value != frames * 480
+            or len(cuts) != 4 or not _trim_residuals(graph, frames, 480, fast=frames == 40, sample_cuts=cuts)):
+        raise ValueError("Unsupported decoder sample boundary")
+    nodes = {n.name: n for n in graph.node}
+    sources = {key: n for n in graph.node for key in n.output}
+    extra = []
+
+    def advance(node, delta):
+        if delta < 0:
+            raise ValueError("Non-monotone decoder crop")
+        if not delta:
+            return
+        prefix = "vc_skip" + node.name
+        args = [node.input[0]]
+        for suffix, value in (("_start", delta), ("_end", 2147483647), ("_axis", 2)):
+            args.append(prefix + suffix)
+            extra.append(helper.make_node("Constant", [], [args[-1]],
+                                          value=numpy_helper.from_array(np.array([value], np.int64))))
+        extra.append(helper.make_node("Slice", args, [prefix]))
+        node.input[0] = prefix
+
+    def attributes(node, stride, kernel, pad):
+        attrs = {a.name: a.ints for a in node.attribute}
+        if (list(attrs["strides"]) != [stride] or list(attrs["kernel_shape"]) != [kernel]
+                or list(attrs["pads"]) != [pad, pad] or list(attrs["dilations"]) != [1]):
+            raise ValueError("Unknown decoder convolution")
+        return attrs["pads"]
+
+    for i, cut in enumerate(cuts):
+        if not cut:
+            continue
+        add = nodes[f"/dec/Add_{1 + 3*i}"]
+        noise = nodes[f"/dec/noise_convs.{i}/Conv"]
+        up = nodes[f"/dec/ups.{i}/ConvTranspose"]
+        clip = nodes["/dec/Slice" + (f"_{i}" if i else "")]
+        # Standard export clips the transposed convolution to noise.shape[2].
+        # Only bypass that slice for unit-step, zero-origin matching grids.
+        if (clip.op_type != "Slice" or len(clip.input) != 5 or clip.input[0] != up.output[0]
+                or up.op_type != "ConvTranspose" or noise.op_type != "Conv"):
+            raise ValueError("Unknown decoder alignment")
+        start, end, axis, step = (sources[key] for key in clip.input[1:])
+        for item, value in ((start, 0), (axis, 2), (step, 1)):
+            literal = sources[item.input[0]]
+            if (item.op_type != "Unsqueeze" or literal.op_type != "Constant"
+                    or numpy_helper.to_array(literal.attribute[0].t).item() != value):
+                raise ValueError("Unknown decoder slice")
+        gather = sources[end.input[0]]
+        shape = sources[gather.input[0]]
+        index = sources[gather.input[1]]
+        if (end.op_type != "Unsqueeze" or gather.op_type != "Gather" or shape.op_type != "Shape"
+                or shape.input[0] != noise.output[0] or index.op_type != "Constant"
+                or numpy_helper.to_array(index.attribute[0].t).item() != 2):
+            raise ValueError("Unknown decoder width")
+        stride = (40, 4, 2, 1)[i]
+        pads = attributes(noise, stride, (80, 8, 4, 1)[i], stride // 2)
+        advance(noise, cut * stride - pads[0])
+        pads[0] = 0
+        stride = (12, 10, 2, 2)[i]
+        pads = attributes(up, stride, stride * 2, stride // 2)
+        # The previous stage has already removed whole strides. Preserve the
+        # left neighbour required by the transposed kernel at this boundary.
+        left = pads[0] + cut - (cuts[i-1] * stride if i else 0)
+        if left < pads[0]:
+            raise ValueError("Invalid decoder boundary")
+        skip = max(0, left // stride - 1)
+        advance(up, skip)
+        pads[0] = left - skip * stride
+        add.input[0], add.input[1] = up.output[0], noise.output[0]
+    graph.node.extend(extra)
+    _sort(graph, True)
+    onnx.checker.check_model(model)
+    return model.SerializeToString()
+
+
+def waveform_tail(data: bytes, frames: int, *, crop_flow=True, crop_stages=False, precise_cuts=None, fast=False) -> bytes:
     """Keep enough left context for both the flow and the local HiFi-GAN convolutions."""
     import json
 
@@ -251,7 +333,13 @@ def waveform_tail(data: bytes, frames: int, *, crop_flow=True, crop_stages=False
     meta = {p.key: p.value for p in model.metadata_props}
     rate = json.loads(meta.get("metadata", "{}")).get("samplingRate")
     total = next(p for p in graph.input if p.name == "feats").type.tensor_type.shape.dim[1].dim_value
-    if rate not in (40000, 48000) or not 44 <= frames < total or len(graph.output) != 1:
+    # Never fall back to the long-window cuts on the 200 ms history path.
+    fast_trim = fast and frames == 40 and crop_stages and precise_cuts == (0, 5, 5, 5)
+    if fast and (rate != 48000 or (not fast_trim and (crop_stages or precise_cuts is not None))
+                 or frames not in range(24, 121, 4) or not 0 < total - frames <= 20):
+        raise ValueError("Unsupported fast waveform window")
+    if (rate not in (40000, 48000) or not (24 if fast else 44) <= frames <= total
+            or (frames == total and not crop_stages) or len(graph.output) != 1):
         raise ValueError("Unsupported waveform window")
     hop = rate // 100
     # Recognize the four-stage RVC v2 generator. Track the left boundary
@@ -300,12 +388,19 @@ def waveform_tail(data: bytes, frames: int, *, crop_flow=True, crop_stages=False
 
     if crop_flow:
         _flow_tail(graph, frames, total)
-    if crop_stages:
+    if fast_trim:
+        _trim_residuals(graph, frames, hop, precise_cuts=precise_cuts, fast=True)
+    elif crop_stages:
         precise = (hop == 480 and frames == 60 and precise_cuts is not None
                    and len(precise_cuts) == 4 and all(type(n) is int and 0 <= n < 26 for n in precise_cuts)
                    and list(precise_cuts) == sorted(precise_cuts))
         if not precise or not _trim_residuals(graph, frames, hop, precise_cuts=precise_cuts):
             _trim_residuals(graph, frames, hop)
+    if frames == total:
+        # No latent/excitation slice is needed. Keep the output time grid.
+        del graph.value_info[:]
+        onnx.checker.check_model(model)
+        return model.SerializeToString()
     nodes = []
     for node in graph.node:
         for i, key in enumerate(node.input):
