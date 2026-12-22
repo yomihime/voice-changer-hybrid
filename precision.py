@@ -162,7 +162,7 @@ def _flow_tail(graph, frames, total):
     graph.node.extend(nodes)
 
 
-def _trim_residuals(graph, frames, hop):
+def _trim_residuals(graph, frames, hop, *, precise_cuts=None):
     """Trim the left side of the four upsampling stages on the original time grid."""
     if (graph.output[0].name != "audio" or len(graph.output[0].type.tensor_type.shape.dim) != 1
             or any("audio" in n.input for n in graph.node)):
@@ -171,9 +171,9 @@ def _trim_residuals(graph, frames, hop):
     nodes = []
     seen = []
     scales = (hop // 40, hop // 4, hop // 2, hop)
-    # Keep 240 ms before the first residuals, then 180 ms. Recompute
-    # the padding boundary through the actual kernels and reject unknown paths.
-    cuts = (16, 22, 22, 22)
+    # Coalesce the per-layer cuts at the four upsamplers, keeping the
+    # residual additions on the same grid. Recheck every convolution.
+    cuts = precise_cuts or (16, 22, 22, 22)
     margin = {"/Mul_3_output_0": 0, "/dec/Transpose_output_0": 0}
     constants = []
 
@@ -212,12 +212,21 @@ def _trim_residuals(graph, frames, hop):
             stride, = attrs.get("strides", [1])
             left = attrs.get("pads", [0])[0]
             if node.op_type == "ConvTranspose":
-                width = width * stride + attrs.get("dilations", [1])[0] * (attrs["kernel_shape"][0] - 1) - left
+                radius = attrs.get("dilations", [1])[0] * (attrs["kernel_shape"][0] - 1)
+                # width is exclusive. The last affected input is width - 1.
+                if precise_cuts:
+                    width = (width - 1) * stride + radius - left + 1
+                else:
+                    width = width * stride + radius - left
             else:
                 width = (width + left + stride - 1) // stride
         nodes.append(node)
         margin[original.output[0]] = width
-    if len(seen) != 4 or margin.get("audio", 26 * hop) > 25 * hop:
+    # 48 kHz direct output, 600 ms window: the earliest candidate is
+    # 600 - 200 - 100 - 12 = 288 ms. RMS interpolates from the 285 ms
+    # center, whose five-frame window begins at 260 ms.
+    limit = (26 if precise_cuts else 25) * hop
+    if len(seen) != 4 or margin.get("audio", limit + 1) > limit:
         return False
     # The streaming ABI returns the original length. Only the discarded
     # prefix is padded. No padded samples may reach resampling, RMS or SOLA.
@@ -232,7 +241,7 @@ def _trim_residuals(graph, frames, hop):
     return True
 
 
-def waveform_tail(data: bytes, frames: int, *, crop_flow=True, crop_stages=False) -> bytes:
+def waveform_tail(data: bytes, frames: int, *, crop_flow=True, crop_stages=False, precise_cuts=None) -> bytes:
     """Keep enough left context for both the flow and the local HiFi-GAN convolutions."""
     import json
 
@@ -292,7 +301,11 @@ def waveform_tail(data: bytes, frames: int, *, crop_flow=True, crop_stages=False
     if crop_flow:
         _flow_tail(graph, frames, total)
     if crop_stages:
-        _trim_residuals(graph, frames, hop)
+        precise = (hop == 480 and frames == 60 and precise_cuts is not None
+                   and len(precise_cuts) == 4 and all(type(n) is int and 0 <= n < 26 for n in precise_cuts)
+                   and list(precise_cuts) == sorted(precise_cuts))
+        if not precise or not _trim_residuals(graph, frames, hop, precise_cuts=precise_cuts):
+            _trim_residuals(graph, frames, hop)
     nodes = []
     for node in graph.node:
         for i, key in enumerate(node.input):
@@ -444,6 +457,38 @@ def _pitch(graph, level):
     for value in graph.value_info:
         if value.name in half:
             value.type.tensor_type.elem_type = T.FLOAT16
+
+
+def rtx_decoder(data: bytes) -> bytes:
+    """Use FP16 for flow and synthesis convolutions without importing ORT."""
+    model = onnx.load_from_string(data)
+    graph = model.graph
+    _, _, phase_inputs = _oscillator(graph)
+    nodes = []
+    groups = set()
+    for i, node in enumerate(graph.node):
+        if (node.op_type not in ("Conv", "ConvTranspose") or phase_inputs.intersection(node.output)
+                or not node.name.startswith(("/flow/", "/dec/"))):
+            nodes.append(node)
+            continue
+        groups.add(node.name.split("/")[1])
+        # RTX uses strongly typed networks. Constant casts are folded by
+        # the builder. Keep all residual additions and the oscillator FP32.
+        prefix = f"vc_half_conv_{i}_"
+        for j, key in enumerate(node.input):
+            if key:
+                node.input[j] = prefix + str(j)
+                nodes.append(helper.make_node("Cast", [key], [node.input[j]], to=T.FLOAT16))
+        output = node.output[0]
+        node.output[0] = prefix + "out"
+        nodes.append(node)
+        nodes.append(helper.make_node("Cast", [node.output[0]], [output], to=T.FLOAT))
+    if groups != {"flow", "dec"}:
+        raise ValueError("Unrecognized RVC convolution layout")
+    del graph.node[:]
+    graph.node.extend(nodes)
+    onnx.checker.check_model(model)
+    return model.SerializeToString()
 
 
 def convert(data: bytes, name: str, level: str, *, double_phase=False) -> bytes:

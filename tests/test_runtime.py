@@ -18,11 +18,27 @@ from hybrid.stream import Window
 DECODER = {"feats", "pitch", "pitchf", "sid", "p_len"}
 
 
+@contextlib.contextmanager
+def fake_module(name, module):
+    # Restoring all of sys.modules evicts unrelated lazy imports. Native ONNX
+    # bindings cannot register their types twice in the same process.
+    missing = object()
+    previous = sys.modules.get(name, missing)
+    sys.modules[name] = module
+    try:
+        yield
+    finally:
+        if previous is missing:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
+
+
 class GraphReuseTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.ov = Mock()
-        self.enterContext(patch.dict(sys.modules, {"openvino": self.ov}))
+        self.enterContext(fake_module("openvino", self.ov))
         for name in ("content_vec_500", "rmvpe", "a", "b"):
             (self.root / (name + ".onnx")).write_bytes(b"local")
 
@@ -96,7 +112,7 @@ class SessionTests(unittest.TestCase):
         self.enterContext(patch.object(runtime, "_graph_key", return_value=None))
         self.ov = Mock()
         self.ov.Core.return_value.available_devices = ["CPU"]
-        self.enterContext(patch.dict(sys.modules, {"openvino": self.ov}))
+        self.enterContext(fake_module("openvino", self.ov))
 
     def make(self, profile, **kwargs):
         rt = runtime.Runtime("voice.onnx", "pretrain", profile, **kwargs)
@@ -192,7 +208,7 @@ class SessionTests(unittest.TestCase):
         group = Mock(ep_name=providers[1])
         group.get_nodes.return_value = [Mock()]
         session.get_provider_graph_assignment_info.return_value = [group]
-        with patch.dict(sys.modules, {"onnxruntime": ort}):
+        with fake_module("onnxruntime", ort):
             with self.assertRaisesRegex(RuntimeError, "No nodes assigned"):
                 runtime._ort("rvc", "rvc.onnx", 9600, "CUDA", None)
             session.disable_fallback.assert_called_once()
@@ -207,7 +223,7 @@ class SessionTests(unittest.TestCase):
             "has_user_compute_stream": "1", "user_compute_stream": "123"}}
         stream = Mock()
         stream.handle.value = 456
-        with patch.dict(sys.modules, {"onnxruntime": ort}):
+        with fake_module("onnxruntime", ort):
             with self.assertRaisesRegex(RuntimeError, "stream binding"):
                 runtime._ort("vec", "vec.onnx", 9600, "CUDA", None, stream)
             requested = ort.InferenceSession.call_args.kwargs["providers"][0]
@@ -227,7 +243,7 @@ class SessionTests(unittest.TestCase):
         session.get_outputs.return_value = [Mock()]
         session.get_outputs.return_value[0].name = "audio"
         session.run.return_value = [np.zeros(1)]
-        with patch.dict(sys.modules, {"onnxruntime": ort}):
+        with fake_module("onnxruntime", ort):
             run, _ = runtime._ort("rvc", "rvc.onnx", 9600, "ORT", None)
             data = dict(feats=np.ones(1, np.float32), pitchf=np.ones(1, np.float32))
             run(data)

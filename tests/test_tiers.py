@@ -88,6 +88,7 @@ class PrecisionRoutes(unittest.TestCase):
             for profile in ("cuda-all" + suffix, "mix-" + "-".join("g2" + t for t in stages)):
                 rt = runtime.Runtime(self.root / "voice.onnx", self.root, profile)
                 self.assertEqual(rt.history, limit * 48)
+                self.assertEqual(rt.index_tier, suffix[-1].upper() if suffix else "A")
                 for block in BLOCKS:
                     for extra in CONTEXTS:
                         w = Window(block, extra, min(block, 4080), rt.history)

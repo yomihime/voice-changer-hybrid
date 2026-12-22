@@ -11,6 +11,7 @@ class Options:
     rms_mix: float = 1.
     volume_mode: str = "rms"
     rmvpe_threshold: float = .03
+    index_scope: str = "auto"
     extra: int = 144000
     overlap: int = 4080
 

@@ -14,6 +14,28 @@ import numpy as np
 
 from hybrid import engine, runtime
 from hybrid.scheduling import PitchQueue
+from hybrid.stream import Preparation
+
+
+class PreparationTests(unittest.TestCase):
+    def test_nested_failure_finishes_once_and_does_not_leak(self):
+        reporter = Preparation()
+        events = []
+        reporter.send = lambda *args: events.append(args)
+
+        @reporter.track
+        def compile_stage():
+            reporter.step("compile", "vec")
+            raise RuntimeError("aborted")
+
+        @reporter.track
+        def prepare(preview=False):
+            compile_stage()
+
+        with self.assertRaises(RuntimeError):
+            prepare(preview=True)
+        reporter.step("warm")
+        self.assertEqual(events, [("predict", "", 0, 0), ("compile", "vec", 0, 0), ("idle", "", 0, 0)])
 
 
 class PitchTests(unittest.TestCase):

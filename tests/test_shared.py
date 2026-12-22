@@ -444,10 +444,18 @@ class SharedWorker(unittest.IsolatedAsyncioTestCase):
                 if busy:
                     self.app.epoch = "active"
                 tick = timer.call_args.args[1]
+                await self.request("/info")
+                self.assertLessEqual(self.app._warm_after, self.app._warm_limit)
+                with patch.object(self.app._warm_cancel, "wait", return_value=True) as wait:
+                    tick()
+                    wait.assert_called_once()
+                    self.assertFalse(base.routes)
+                self.app._warm_after = 0.
                 tick()
                 self.assertEqual(bool(base.routes), not busy)
                 self.assertEqual(base.prepare_needed, busy)
                 await self.request(OPEN, self.a, **{"x-vcc-profile": "cpu"})
+                self.assertTrue(self.app._warm_cancel.is_set())
                 self.assertIn("cuda-vec", self.app.resident)
                 self.assertFalse(base.prepare_needed)
                 self.app.close()

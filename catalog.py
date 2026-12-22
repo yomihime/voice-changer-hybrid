@@ -144,7 +144,8 @@ def read_slot(root, number):
     source = _asset(entry, "model", {".onnx"} if data["isONNX"] else {".pth"})
     needs_export = False
     model = source
-    if os.environ.get("VC_HYBRID_VARIANT") == "torch-cuda":
+    variant = os.environ.get("VC_HYBRID_VARIANT")
+    if variant == "torch-cuda" or (variant == "torch-rtx-cuda" and data["isONNX"]):
         if data["isONNX"]:
             raise ValueError("PyTorch CUDA requires the original RVC v2 PTH")
     elif data.get("hybridFile") and os.path.lexists(entry.folder / data["hybridFile"]):
@@ -173,7 +174,9 @@ def read_slot(root, number):
     if data.get("indexFile") not in ("", None):
         index = _asset(entry, "index", {".index"})
         if INDEX_AVAILABLE:
-            parameters.extend(["index", "protect"] if data["f0"] else ["index"])
+            parameters.extend(["index", "index_scope"])
+            if data["f0"]:
+                parameters.append("protect")
     speakers = data.get("speakers") or {"0": "target"}
     if (not isinstance(speakers, dict) or len(speakers) > 256
             or any(str(i) not in speakers for i in range(len(speakers)))):

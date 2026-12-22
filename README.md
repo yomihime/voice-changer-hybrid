@@ -4,7 +4,11 @@
 
 [Voice Changer](https://github.com/yomihime/voice-changer) で、あなたの声を好きな音色に変えるエンジンです。お手元のモデルは PTH、ONNX、それとも ZIP？ ファイルの名前の最後を、ちょこっと見てみてね。
 
-**Hybrid 1.18.0-rc.2 · RC 2**　Client と Server を更新したら、Server で Hybrid 1.18.0-rc.2 も選んでね。
+**Hybrid 1.19.0-rc.1** は Client 1.0.0-rc.2 以降に対応します。新機能を使うには [Desktop RC 3](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0-rc.3) に更新し、Server の「構成」で Hybrid、**TensorRT-RTX**、**PyTorch CUDA** を選びます。対応する RTX は Ampere 以降です。RTX 20 シリーズなどでは対応する PyTorch CUDA を選んでください。
+
+Client で「自動」と最高品質 A・高品質 E・バランス D・高速 F のいずれかを選ぶと、TensorRT-RTX を優先します。対象は標準の埋め込みモデルを使う 48 kHz・F0 ありの RVC v2 PTH です。CUDA Graph を有効にし、音高の一括処理はオフにしてください。A では追加推論時間を最大 10 秒に設定できます。
+
+初回は元の PTH を残して変換・コンパイルします。次回からはローカルキャッシュを再利用します。準備に失敗した場合や手動で PyTorch CUDA を選んだ場合は、元の PTH を直接読み込みます。
 
 Hybrid の RVC で、GPU メモリの使い方を見直し、CPU や Intel 内蔵 GPU での処理も軽くしました。 無音が続くと計算の一部を休ませ、話し始めに必要な音の履歴は残します。
 

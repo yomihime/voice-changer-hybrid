@@ -1,9 +1,39 @@
 """48 kHz mono timeline. Only the decoder view loses its leading context."""
 from dataclasses import dataclass
 from math import pi, gcd
-from functools import lru_cache
+from functools import lru_cache, wraps
+import threading
 
 import numpy as np
+
+
+class Preparation:
+    """Opt-in IPC, independent of the audio lock and the PCM timeline."""
+    def __init__(self):
+        self.send = None
+        self.local = threading.local()
+
+    def step(self, phase, stage=""):
+        if self.send and getattr(self.local, "active", False):
+            self.send(phase, stage, *getattr(self.local, "count", (0, 0)))
+
+    def track(self, function):
+        @wraps(function)
+        def call(*args, **kwargs):
+            if not self.send or getattr(self.local, "active", False):
+                return function(*args, **kwargs)
+            self.local.active = True
+            self.local.count = (0, 0)
+            try:
+                self.step("predict" if kwargs.get("preview") else "load")
+                return function(*args, **kwargs)
+            finally:
+                self.step("idle")
+                self.local.active = False
+        return call
+
+
+preparation = Preparation()
 
 
 # Transport units are 128 samples, feature frames are 20 ms. Their
@@ -59,6 +89,7 @@ class Window:
     overlap: int = OVERLAP
     history: int = DECODER_HISTORY
     fast_waveform: bool = False
+    short_pitch_tier: str | None = None
 
     def __post_init__(self):
         if self.extra not in CONTEXTS or self.overlap not in OVERLAPS:
@@ -103,9 +134,21 @@ class Window:
         return self.decoded - self.hop - (self.overlap + SEARCH + HOP) // (2 * HOP)
 
     @property
+    def short_pitch(self):
+        # At 200 ms, 32 RMVPE frames still leave 110 ms of history.
+        # Shorter blocks showed contour regressions at the same window.
+        # Keep user-selected short contexts unchanged as well.
+        return (self.short_pitch_tier in ("D", "F", "G") and self.hop == 20
+                and self.graph_frames > 24 * HOP)
+
+    @property
     def pitch_graph_frames(self):
         # Include at least 110 ms beyond each new block. For long blocks the
         # decoder reads older F0 from the lane's untransposed rolling history.
+        # RMVPE pads to multiples of 32 frames. Keep the normal window when
+        # 31 hops plus the right endpoint would leave too little overlap.
+        if self.short_pitch:
+            return 24 * HOP
         return min(self.graph_frames, max(PITCH_ANALYSIS, self.block + 4 * HOP))
 
     @property
@@ -324,7 +367,23 @@ class Timeline:
         if hz.size != n + 1 or np.any(hz < 0) or np.any(hz > 8000):
             raise ValueError("Invalid RMVPE result")
         # Centered RMVPE includes both boundaries of this window.
-        self.pitch[-(n + 1):] = hz.reshape(-1)
+        current = self.pitch[-(n + 1):]
+        raw = hz.reshape(-1)
+        if self.window.short_pitch and self.position > self.window.block:
+            # All corrections are on previously analyzed, untransposed
+            # history. Never smooth the new packet or the look-ahead.
+            if self.window.short_pitch_tier == "D":
+                # Keep the previous estimate at the left boundary, where
+                # the new analysis has less than 30 ms of left context.
+                current[PITCH_LAG:] = raw[PITCH_LAG:]
+            else:
+                width = len(raw) - self.window.hop - PITCH_LAG
+                old, new = current[:width], raw[:width]
+                close = (old > 0) & (new > 0) & (np.abs(new - old) < new * .08)
+                old[:] = np.where(close, old * .6 + new * .4, new)
+                current[width:] = raw[width:]
+        else:
+            current[:] = raw
         aligned = self.pitch[-self.window.decoded - PITCH_LAG:-PITCH_LAG]
         return aligned * np.float32(2 ** (semitones / 12))
 
@@ -335,12 +394,16 @@ class Timeline:
         if self.noise is None:
             self.noise = self.rng.standard_normal((1, 192, frames), dtype=np.float32)
             self.excitation = self.rng.standard_normal((1, frames * HOP, 1), dtype=np.float32)
+            # The trailing noise columns are strided. NumPy's RNG needs
+            # contiguous output, so keep one scratch block per timeline.
+            self._noise_block = np.empty((1, 192, hop), dtype=np.float32)
         else:
             self.noise[:, :, :-hop] = self.noise[:, :, hop:]
-            self.noise[:, :, -hop:] = self.rng.standard_normal((1, 192, hop), dtype=np.float32)
+            self.rng.standard_normal(dtype=np.float32, out=self._noise_block)
+            self.noise[:, :, -hop:] = self._noise_block
             block = self.window.block
             self.excitation[:, :-block] = self.excitation[:, block:]
-            self.excitation[:, -block:] = self.rng.standard_normal((1, block, 1), dtype=np.float32)
+            self.rng.standard_normal(dtype=np.float32, out=self.excitation[:, -block:])
 
     def sources(self, hz, phase_sums=None, *, prepared=False):
         """Explicit sources only for graphs prepared with the streaming converter."""

@@ -10,6 +10,19 @@ if __package__:
 else:
     import ov_gpu, rocm
 
+# The client sends cuda-all (no suffix) for Ultra Quality A.
+RTX_PROFILES = frozenset(("cuda-all", "cuda-all-e", "cuda-all-d", "cuda-all-f"))
+
+
+def rtx_cache_value(name, minimum, maximum, default):
+    raw = os.environ.get("VC_HYBRID_RTX_" + name, "")
+    if len(raw) <= len(str(maximum)) and raw.isascii() and raw.isdecimal():
+        value = int(raw)
+        if minimum <= value <= maximum:
+            return value
+    return default
+
+
 # The original all-CUDA ID remains the full-precision preset for old clients.
 # Values are effective transformations per stage, so E/D/F/G can share Vec
 # and D/F/G can share their phase-protected decoder.
@@ -88,6 +101,8 @@ RUNTIMES = {
     "torch-ov": ("torch", "openvino"),
     "torch-all": ("torch", "onnxruntime", "openvino"),
 }
+RUNTIMES.update({key.replace("torch-", "torch-rtx-"): value
+                 for key, value in RUNTIMES.items() if key.startswith("torch-")})
 
 
 def installed_runtimes():
@@ -177,7 +192,10 @@ class Policy:
         if "onnxruntime" in modules:
             devices.add("ORT")
         graph = os.environ.get("VC_HYBRID_ACCEL") == "graph"
-        self.ort_cuda = ("ORT" in devices and variant in ("cuda", "cuda-only", "torch-ort", "torch-all")
+        # RTX adds an accelerator to Torch; it does not remove the base
+        # package's ORT CUDA provider (also used by mixed warm-up routes).
+        base_variant = variant.replace("torch-rtx-", "torch-", 1)
+        self.ort_cuda = ("ORT" in devices and base_variant in ("cuda", "cuda-only", "torch-ort", "torch-all")
                          and (self.mask != "111" and cuda_available() if self.enabled else initial.startswith("cuda")))
         self.cards = []
         if "torch" in modules and "1" not in self.mask and graph:
