@@ -1,5 +1,6 @@
-"""TensorRT-RTX acceleration for automatic CUDA E, D and F presets on Windows."""
+"""TensorRT-RTX acceleration for automatic CUDA A, E, D and F presets on Windows."""
 from hashlib import sha256
+from collections import OrderedDict
 from pathlib import Path
 from threading import Lock
 from contextlib import ExitStack
@@ -9,10 +10,26 @@ import tempfile
 
 import numpy as np
 
+if __package__:
+    from .policy import RTX_PROFILES, rtx_cache_value
+    from .stream import preparation
+else:
+    from policy import RTX_PROFILES, rtx_cache_value
+    from stream import preparation
+
 
 def supported(name, capability):
     # Turing has no FP32 GEMM support in TensorRT-RTX 1.8.
     return "RTX" in name.upper().split() and capability >= (8, 0)
+
+
+def has_headroom(ordinal, *, reserve=False):
+    try:
+        import torch
+        free, total = torch.cuda.mem_get_info(ordinal)
+        return free >= max(2048 << 20, total // 12) + ((1024 << 20) if reserve else 0)
+    except (RuntimeError, OSError):
+        return False
 
 
 def eligible(runtime, preference, slot):
@@ -20,7 +37,7 @@ def eligible(runtime, preference, slot):
             or not os.environ.get("VC_HYBRID_VARIANT", "").startswith("torch-rtx-")
             or os.environ.get("VC_HYBRID_PHASE64") == "1"
             or os.environ.get("VC_HYBRID_PITCH_BATCH") == "1"
-            or runtime.profile not in ("cuda-all-e", "cuda-all-d", "cuda-all-f") or not slot.metadata.get("f0")
+            or runtime.profile not in RTX_PROFILES or not slot.metadata.get("f0")
             or slot.metadata.get("samplingRate") != 48000):
         return False
     import torch
@@ -28,12 +45,43 @@ def eligible(runtime, preference, slot):
     return supported(torch.cuda.get_device_name(ordinal), torch.cuda.get_device_capability(ordinal))
 
 
+_ram = OrderedDict()
+_ram_lock = Lock()
+
+
+def _remember(path, blob):
+    if path and os.environ.get("VC_HYBRID_RTX_RAM") == "1":
+        limit = rtx_cache_value("RAM_MIB", 256, 65536, 2048) << 20
+        if len(blob) > limit:
+            return blob
+        with _ram_lock:
+            _ram[path] = blob
+            _ram.move_to_end(path)
+            used = sum(map(len, _ram.values()))
+            while used > limit:
+                used -= len(_ram.popitem(last=False)[1])
+    return blob
+
+
 def _read(path):
+    # The key includes the model digest, GPU, TensorRT version and exact shape.
+    if path and os.environ.get("VC_HYBRID_RTX_RAM") == "1":
+        with _ram_lock:
+            if path in _ram:
+                _ram.move_to_end(path)
+                return _ram[path]
+    if os.environ.get("VC_HYBRID_RTX_DISK") == "0":
+        return None
     try:
         if path and path.is_file() and not path.is_symlink() and path.stat().st_size <= 768 << 20:
             data = path.read_bytes()
             if len(data) > 32 and sha256(memoryview(data)[32:]).digest() == data[:32]:
-                return data[32:]
+                # Eviction follows last use, including hits on an older plan.
+                try:
+                    os.utime(path, None)
+                except OSError:
+                    pass
+                return _remember(path, data[32:])
     except OSError:
         pass
     return None
@@ -42,6 +90,9 @@ def _read(path):
 def _store(path, data):
     # Only the local worker writes these plans. Never consume a plan from a model ZIP.
     if not path:
+        return
+    _remember(path, data)
+    if os.environ.get("VC_HYBRID_RTX_DISK") == "0":
         return
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -62,7 +113,7 @@ def _store(path, data):
         pass  # A full or read-only cache must not prevent conversion.
 
 
-def _compile(trt, logger, source, shapes, output):
+def _compile(trt, logger, source, shapes, output, *, strict=False):
     builder = trt.Builder(logger)
     network = builder.create_network(0)
     parser = trt.OnnxParser(network, logger)
@@ -77,7 +128,12 @@ def _compile(trt, logger, source, shapes, output):
             network.unmark_output(tensor)
     if network.num_outputs != 1:
         raise ValueError("Unexpected TensorRT-RTX outputs")
-    plan = builder.build_serialized_network(network, builder.create_builder_config())
+    config = builder.create_builder_config()
+    if strict:
+        config.clear_flag(trt.BuilderFlag.TF32)
+        if config.get_flag(trt.BuilderFlag.TF32):
+            raise RuntimeError("TensorRT-RTX could not disable TF32")
+    plan = builder.build_serialized_network(network, config)
     if not plan:
         raise RuntimeError("TensorRT-RTX compilation failed")
     return bytes(plan)
@@ -155,6 +211,7 @@ class _Encoder:
 
     def __init__(self, torch, device, source):
         self.graph, weights = _compact_encoder(source)
+        preparation.step("transfer", "vec")
         flat = torch.from_numpy(np.concatenate([w.ravel() for w in weights.values()])).to(device)
         self.views = {}
         offset = 0
@@ -485,6 +542,8 @@ def _plan_key(version, uuid, name, frames, tail, trim, level=None):
     cuts = precise_cuts(tail, level) if trim else None
     if cuts:
         key += ("precise-v1", cuts)
+    if level == "a":
+        return key + ("fp32-no-tf32-v1",)
     return key + ("mixed-v1", level) if level else key
 
 
@@ -496,7 +555,7 @@ def precise_cuts(tail, level):
     # 200 ms blocks only. Changing the second upsampler's width in mixed
     # precision perturbs rounding enough to flip near-tied SOLA decisions.
     if tail == 60 and os.environ.get("VC_HYBRID_TRIM_RESIDUALS") == "precise":
-        if level is None:
+        if level in (None, "a"):
             return (20, 25, 25, 25)
         if level == "d":
             return (20, 22, 25, 25)
@@ -506,7 +565,7 @@ def precise_cuts(tail, level):
 def stage_source(api, name, path, frames, tail, level):
     source = (api._tail_graph(path, frames, tail, crop_stages=trim_residuals(tail),
                               precise_cuts=precise_cuts(tail, level)) if tail else path.read_bytes())
-    if not level:
+    if not level or level == "a":
         return source
     if __package__:
         from . import precision
@@ -560,10 +619,12 @@ def _load_stage(api, name, path, frames, ordinal, tail, level, pipeline, workspa
 
         target = file(b"plan")
         jit = file(b"pipeline-jit-v1" if pipeline else b"jit")
+        preparation.step("cache", name)
         plan = _read(target)
         stage = None
         if plan:
             try:
+                preparation.step("transfer", name)
                 stage = Stage(torch, trt, device, logger, shapes, api.OUTPUTS[name], plan, jit,
                               encoder, pipeline, workspace)
             except (RuntimeError, ValueError):
@@ -575,12 +636,14 @@ def _load_stage(api, name, path, frames, ordinal, tail, level, pipeline, workspa
             else:
                 source = stage_source(api, name, path, frames, tail, level)
                 bindings = shapes
-            plan = _compile(trt, logger, source, bindings, api.OUTPUTS[name])
+            preparation.step("compile", name)
+            plan = _compile(trt, logger, source, bindings, api.OUTPUTS[name], strict=level == "a")
+            preparation.step("transfer", name)
             stage = Stage(torch, trt, device, logger, shapes, api.OUTPUTS[name], plan, jit,
                           encoder, pipeline, workspace)
             _store(target, plan)
     return stage, dict(device="CUDA", runtime="tensorrt-rtx", acceleration="graph", stateless=True,
                        version=trt.__version__, inputs=shapes, runtimeCacheHit=stage.hit,
-                       graphPrecision=level or "a",
+                       graphPrecision=level or "a", disableTF32=level == "a",
                        **({"residentWeightBytes": encoder.nbytes} if encoder else {}),
                        **({"waveformFrames": tail} if tail else {}))

@@ -4,9 +4,11 @@
 
 [Voice Changer](https://github.com/yomihime/voice-changer) で、あなたの声を好きな音色に変えるエンジンです。お手元のモデルは PTH、ONNX、それとも ZIP？ ファイルの名前の最後を、ちょこっと見てみてね。
 
-**Hybrid 1.19.0-rc.1 以降**では、対応する RTX なら「自動」＋高品質 E・バランス D・高速 F のいずれかで **TensorRT-RTX** を優先します。RTX 20 シリーズや RTX 以外の NVIDIA GPU では、対応する **PyTorch CUDA** を選んでください。公開中の RC2 は PyTorch CUDA を使います。
+**Hybrid 1.19.0-rc.1** は Client 1.0.0-rc.2 以降に対応します。新機能を使うには [Desktop RC 3](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0-rc.3) に更新し、Server の「構成」で Hybrid、**TensorRT-RTX**、**PyTorch CUDA** を選びます。対応する RTX は Ampere 以降です。RTX 20 シリーズなどでは対応する PyTorch CUDA を選んでください。
 
-Client では「自動」を選び、高品質 E、バランス D、高速 F のどれかを試してみてください。標準の埋め込みモデルを使う 48 kHz・F0 ありの RVC v2 PTH を、CUDA Graph 有効、音高の一括処理オフで変換すると、TensorRT-RTX を優先します。初回は元の PTH を残したまま変換・コンパイルし、次回からキャッシュを使います。準備できない場合は PyTorch CUDA で続けます。 手動で PyTorch CUDA を選ぶと、いつでも元の PTH から推論できます。
+Client で「自動」と最高品質 A・高品質 E・バランス D・高速 F のいずれかを選ぶと、TensorRT-RTX を優先します。対象は標準の埋め込みモデルを使う 48 kHz・F0 ありの RVC v2 PTH です。CUDA Graph を有効にし、音高の一括処理はオフにしてください。A では追加推論時間を最大 10 秒に設定できます。
+
+初回は元の PTH を残して変換・コンパイルします。次回からはローカルキャッシュを再利用します。準備に失敗した場合や手動で PyTorch CUDA を選んだ場合は、元の PTH を直接読み込みます。
 
 Hybrid の RVC で、GPU メモリの使い方を見直し、CPU や Intel 内蔵 GPU での処理も軽くしました。 無音が続くと計算の一部を休ませ、話し始めに必要な音の履歴は残します。
 

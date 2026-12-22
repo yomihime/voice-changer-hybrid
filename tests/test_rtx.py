@@ -12,6 +12,28 @@ from hybrid.transport import Transport
 
 
 class TensorRtx(unittest.TestCase):
+    def test_rtx_keeps_base_cuda_profiles_and_respects_permissions(self):
+        settings = dict(VC_HYBRID_POLICY="333", VC_HYBRID_ACCEL="graph",
+                        VC_HYBRID_RUNTIMES="torch,ort,ov", VC_HYBRID_WARM_PROFILES="")
+        with patch.dict(os.environ, settings, clear=True), \
+                patch.object(policy, "find_spec", return_value=object()), \
+                patch.object(policy, "torch_devices", return_value=[dict(id=0, name="RTX")]), \
+                patch.object(policy, "cuda_available", return_value=True):
+            for suffix in ("all", "ort", "cuda", "ov"):
+                os.environ["VC_HYBRID_VARIANT"] = "torch-" + suffix
+                base = policy.Policy("cuda-all")
+                os.environ["VC_HYBRID_VARIANT"] = "torch-rtx-" + suffix
+                extended = policy.Policy("cuda-all")
+                self.assertEqual(extended.profiles, base.profiles)
+                self.assertEqual(extended.ort_cuda, suffix in ("all", "ort"))
+            os.environ.update(VC_HYBRID_VARIANT="torch-rtx-all",
+                              VC_HYBRID_WARM_PROFILES="cpu,cuda-vec,cuda-all")
+            self.assertEqual(policy.Policy("cuda-all").warm, ("cpu", "cuda-vec", "cuda-all"))
+            with patch.dict(os.environ, VC_HYBRID_RUNTIMES="torch,ov"), self.assertRaises(ValueError):
+                policy.Policy("cuda-all")
+            with patch.object(policy, "cuda_available", return_value=False), self.assertRaises(ValueError):
+                policy.Policy("cuda-all")
+
     def test_pipeline_scope_and_opt_out(self):
         with patch.dict(os.environ, VC_HYBRID_RTX_PIPELINE="1", VC_HYBRID_RTX_FEATURES="1",
                         VC_HYBRID_PARALLEL_FRONT="1"):
@@ -272,6 +294,11 @@ class TensorRtx(unittest.TestCase):
             return rtx._plan_key("1.8", "card", name, 147840, None, False, level)
 
         with patch.dict(os.environ, VC_HYBRID_ACCEL="graph", VC_HYBRID_VARIANT="torch-rtx-all"):
+            ultra = Runtime("voice.pth", ".", "cuda-all")
+            self.assertEqual(ultra.history, 9960 * 48)
+            for name in ("vec", "f0", "rvc"):
+                self.assertEqual(ultra._rtx_level(name), "a")
+                self.assertNotEqual(key(name, "a"), key(name, None))
             for tier, decoder, pitch in (("e", None, None), ("d", "d", None), ("f", "d", "f")):
                 runtime = Runtime("voice.pth", ".", "cuda-all-" + tier)
                 self.assertIsNone(runtime._rtx_level("vec"))
@@ -279,6 +306,26 @@ class TensorRtx(unittest.TestCase):
                 self.assertEqual(runtime._rtx_level("f0"), pitch)
         self.assertNotEqual(key("rvc", "d"), key("rvc", None))
         self.assertNotEqual(key("f0", "f"), key("f0", None))
+
+    def test_ultra_clears_tf32_and_rejects_an_ignored_flag(self):
+        from unittest.mock import Mock
+        trt = Mock()
+        builder = trt.Builder.return_value
+        network = builder.create_network.return_value
+        network.num_inputs, network.num_outputs = 0, 1
+        network.get_output.return_value.name = "audio"
+        config = builder.create_builder_config.return_value
+        builder.build_serialized_network.return_value = b"plan"
+        args = trt, None, b"graph", {}, "audio"
+        rtx._compile(*args)
+        config.clear_flag.assert_not_called()
+        config.get_flag.return_value = False
+        self.assertEqual(rtx._compile(*args, strict=True), b"plan")
+        config.clear_flag.assert_called_once_with(trt.BuilderFlag.TF32)
+        config.get_flag.return_value = True
+        with self.assertRaisesRegex(RuntimeError, "TF32"):
+            rtx._compile(*args, strict=True)
+        self.assertEqual(builder.build_serialized_network.call_count, 2)
 
     def test_windows_standard_presets(self):
         self.assertFalse(rtx.supported("NVIDIA GeForce GTX 1660", (7, 5)))
@@ -296,8 +343,8 @@ class TensorRtx(unittest.TestCase):
             for tier in "ag":
                 config.profile = "cuda-all-" + tier
                 self.assertFalse(rtx.eligible(config, "auto", slot))
-            for tier in "edf":
-                config.profile = "cuda-all-" + tier
+            for profile in ("cuda-all", "cuda-all-e", "cuda-all-d", "cuda-all-f"):
+                config.profile = profile
                 self.assertTrue(rtx.eligible(config, "auto", slot))
                 for runtime in ("torch", "ort", "ov"):
                     self.assertFalse(rtx.eligible(config, runtime, slot))
@@ -305,17 +352,88 @@ class TensorRtx(unittest.TestCase):
                                ("VC_HYBRID_PHASE64", "1")):
                 with patch.dict(os.environ, {key: value}):
                     self.assertFalse(rtx.eligible(config, "auto", slot))
-            config.profile = "cuda-all"
+            config.profile = "mix-g0a-g0a-g0a"
             self.assertFalse(rtx.eligible(config, "auto", slot))
+
+    def test_standby_needs_headroom_and_prefers_current_graphs(self):
+        from hybrid.runtime import Runtime
+        cuda = SimpleNamespace(mem_get_info=lambda device: (2047 << 20, 8 << 30))
+        old = SimpleNamespace(key=("vec", "old"))
+        previous = SimpleNamespace(key=("rvc", "same"))
+        active = SimpleNamespace(key=previous.key)
+        rt = SimpleNamespace(rtx_model=True, _reason=None, device_ids={"rvc": 0},
+                             _graphs={"vec": old, "rvc": previous}, torch_cuda=True, _reuse={})
+        rt.standby_allowed = lambda: Runtime.standby_allowed(rt)
+        with patch.dict(sys.modules, torch=SimpleNamespace(cuda=cuda)):
+            self.assertIsNone(Runtime.standby_graphs(rt))
+            cuda.mem_get_info = lambda device: (2048 << 20, 8 << 30)
+            saved = Runtime.standby_graphs(rt)
+            self.assertFalse(rtx.has_headroom(0, reserve=True))
+            with patch.dict(os.environ, VC_HYBRID_RTX_VRAM="off"):
+                self.assertIsNone(Runtime.standby_graphs(rt))
+            cuda.mem_get_info = lambda device: (4096 << 20, 64 << 30)
+            self.assertFalse(rtx.has_headroom(0))
+        source = SimpleNamespace(torch_cuda=True, _reason=None, _graphs={"rvc": active}, _sessions={},
+                                 _offer_fronts=lambda reuse: None)
+        Runtime.reuse_from(rt, source, saved)
+        self.assertIs(rt._reuse[old.key], old)
+        self.assertIs(rt._reuse[previous.key], active)
+
+    def test_ram_only_cache_is_bounded_and_never_updates_disk(self):
+        # Exercise the byte budget without allocating hundreds of MiB.
+        class Plan:
+            def __init__(self, mib):
+                self.size = mib << 20
+
+            def __len__(self):
+                return self.size
+
+        with TemporaryDirectory() as folder, patch.dict(rtx._ram, clear=True), \
+                patch.dict(os.environ, VC_HYBRID_RTX_RAM="1", VC_HYBRID_RTX_RAM_MIB="256",
+                           VC_HYBRID_RTX_DISK="0"):
+            a, b, c = (Path(folder) / k for k in "abc")
+            first = Plan(128)
+            rtx._store(a, first)
+            rtx._store(b, Plan(128))
+            self.assertIs(rtx._read(a), first)
+            rtx._store(c, Plan(257))
+            self.assertIsNone(rtx._read(c))
+            self.assertEqual(list(rtx._ram), [b, a])
+            rtx._store(c, Plan(128))
+            self.assertIsNone(rtx._read(b))
+            self.assertEqual(list(rtx._ram), [a, c])
+            self.assertFalse(list(Path(folder).iterdir()))
+            for raw, limit in (("4096", 4096), ("65536", 65536), ("255", 2048),
+                               ("65537", 2048), ("", 2048), ("2e3", 2048)):
+                with self.subTest(raw=raw), patch.dict(os.environ, VC_HYBRID_RTX_RAM_MIB=raw):
+                    exact = Plan(limit)
+                    rtx._store(a, exact)
+                    self.assertIs(rtx._read(a), exact)
+                    self.assertEqual(list(rtx._ram), [a])
+                    rtx._store(c, Plan(limit + 1))
+                    self.assertIsNone(rtx._read(c))
+            with patch.dict(os.environ, VC_HYBRID_RTX_RAM="0"):
+                self.assertIsNone(rtx._read(a))
+                rtx._store(b, b"off")
+            self.assertIsNone(rtx._read(b))
+            with patch.dict(os.environ, VC_HYBRID_RTX_DISK="1"):
+                rtx._store(a, b"old")
+                self.assertTrue(a.is_file())
+            rtx._ram.clear()
+            self.assertIsNone(rtx._read(a))
 
     def test_corrupt_cache_is_ignored(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / ("1" * 64 + ".rtx")
             self.assertIsNone(rtx._read(path))
             rtx._store(path, b"example")
+            os.utime(path, (100, 100))
             self.assertEqual(rtx._read(path), b"example")
+            self.assertGreater(path.stat().st_mtime, 100)
             path.write_bytes(path.read_bytes()[:-1])
+            os.utime(path, (100, 100))
             self.assertIsNone(rtx._read(path))
+            self.assertEqual(path.stat().st_mtime, 100)
 
     def test_shared_explicit_torch_is_separate(self):
         base = SimpleNamespace(profile="cuda-all-e", effective="torch", preference="auto",
@@ -323,8 +441,8 @@ class TensorRtx(unittest.TestCase):
                                    enabled=True, compatible=lambda *a, **kw: "torch"))
         transport = SimpleNamespace(runtime=base)
         with patch.dict(os.environ, VC_HYBRID_VARIANT="torch-rtx-cuda"):
-            for tier in "edf":
-                base.profile = "cuda-all-" + tier
+            for profile in ("cuda-all", "cuda-all-e", "cuda-all-d", "cuda-all-f"):
+                base.profile = profile
                 self.assertEqual(Transport.route_id(transport, None, base.profile, "auto"), base.profile)
                 self.assertEqual(Transport.route_id(transport, None, base.profile, "torch"), "torch:" + base.profile)
             self.assertEqual(policy.RUNTIMES["torch-rtx-all"], policy.RUNTIMES["torch-all"])

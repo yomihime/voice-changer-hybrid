@@ -1,9 +1,39 @@
 """48 kHz mono timeline. Only the decoder view loses its leading context."""
 from dataclasses import dataclass
 from math import pi, gcd
-from functools import lru_cache
+from functools import lru_cache, wraps
+import threading
 
 import numpy as np
+
+
+class Preparation:
+    """Opt-in IPC, independent of the audio lock and the PCM timeline."""
+    def __init__(self):
+        self.send = None
+        self.local = threading.local()
+
+    def step(self, phase, stage=""):
+        if self.send and getattr(self.local, "active", False):
+            self.send(phase, stage, *getattr(self.local, "count", (0, 0)))
+
+    def track(self, function):
+        @wraps(function)
+        def call(*args, **kwargs):
+            if not self.send or getattr(self.local, "active", False):
+                return function(*args, **kwargs)
+            self.local.active = True
+            self.local.count = (0, 0)
+            try:
+                self.step("predict" if kwargs.get("preview") else "load")
+                return function(*args, **kwargs)
+            finally:
+                self.step("idle")
+                self.local.active = False
+        return call
+
+
+preparation = Preparation()
 
 
 # Transport units are 128 samples, feature frames are 20 ms. Their

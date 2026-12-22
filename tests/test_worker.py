@@ -160,6 +160,31 @@ class Worker(unittest.TestCase):
             self.assertEqual(runtime.info["pipelineInfo"]["stageMs"], {"vec": 1.2, "f0": 3, "rvc": 9.5})
             self.assertNotIn("stream", runtime.info["pipelineInfo"])
 
+    @patch.dict(os.environ, VC_HYBRID_POLICY="111", VC_HYBRID_WARM_PROFILES="")
+    def test_atomic_profile_window_validates_before_single_warmup(self):
+        rt = self.start("6")
+        self.assertTrue(rt.info["clientCapabilities"]["hybridWindow"])
+        rt.update("tran", "11")
+        old = rt.engine
+        for value in ("auto:cpu:60:0:4080", "auto:cpu:61:240000:4080", "auto:cpu:60:240000:1",
+                      "auto:cpu:60:240000", "bad:cpu:60:240000:4080", "auto:cuda-all:60:240000:4080",
+                      "auto:cpu:45:240000:4080"):
+            with self.assertRaises((ValueError, RuntimeError)):
+                rt.update("hybridWindow", value)
+            self.assertIs(rt.engine, old)
+            self.assertEqual((rt.chunk, rt.options.extra), (75, 144000))
+        with patch.object(rt, "select", wraps=rt.select) as select:
+            rt.update("hybridWindow", "auto::60:240000:4080")
+            rt.update("hybridWindow", "auto:cpu:60:240000:4080")
+            select.assert_called_once()
+        self.assertEqual((rt.engine.frames, rt.options.extra, rt.options.pitch), (7680, 240000, 11))
+        self.assertTrue(old.closed)
+        child = rt.fork()
+        self.addCleanup(child.close)
+        self.assertFalse(child.info["clientCapabilities"]["hybridWindow"])
+        with self.assertRaises(ValueError):
+            child.update("hybridWindow", "auto:cpu:75:144000:4080")
+
     def test_failed_load_preserves_working_engine(self):
         runtime = self.start("6")
         engine, epoch = runtime.engine, runtime.epoch
@@ -192,6 +217,75 @@ class Worker(unittest.TestCase):
         self.assertIsNone(runtime.engine.standby)
         runtime.close()
         self.assertIsNone(runtime._timer)
+
+    @patch.dict(os.environ, VC_HYBRID_RTX_VRAM="auto")
+    def test_rtx_standby_deadline_controls_reuse_and_release(self):
+        runtime = self.start("2")
+        with patch.object(threading.Timer, "start"), patch.object(time, "monotonic") as clock, \
+                patch.dict("sys.modules", torch=unittest.mock.Mock()) as modules:
+            for raw, seconds in (("5", 5), ("180", 180), ("3600", 3600), ("4", 30),
+                                 ("3601", 30), ("", 30), ("9.5", 30)):
+                with self.subTest(raw=raw), patch.dict(os.environ, VC_HYBRID_RTX_VRAM_SECONDS=raw):
+                    clock.return_value = 100
+                    runtime._remember(("old",), headroom=lambda: True)
+                    self.assertEqual(runtime._timer.interval, 1)
+                    self.assertEqual(runtime._standby[2], 100 + seconds)
+                    clock.return_value = 100 + seconds - 1
+                    self.assertEqual(runtime._take_standby(2, runtime.chunk), ("old",))
+                    runtime._remember(("new",), headroom=lambda: True)
+                    clock.return_value += seconds
+                    modules["torch"].cuda.empty_cache.reset_mock()
+                    runtime._timer.function()
+                    modules["torch"].cuda.empty_cache.assert_called_once()
+                    self.assertIsNone(runtime._standby)
+                    self.assertIsNone(runtime._timer)
+            with patch.dict(os.environ, VC_HYBRID_RTX_VRAM="off", VC_HYBRID_RTX_VRAM_SECONDS="5"):
+                runtime._remember(("disabled",), headroom=lambda: True)
+                self.assertIsNone(runtime._timer)
+                runtime._remember("ordinary decoder")
+                self.assertEqual(runtime._timer.interval, 30)
+
+    @patch.dict(os.environ, VC_HYBRID_RTX_VRAM="off")
+    def test_rtx_decoder_cannot_bypass_disabled_standby_on_slot_change(self):
+        runtime = self.start("2")
+        runtime.engine.runtime = unittest.mock.Mock(rtx_model="voice.onnx")
+        runtime.select(11)
+        self.assertIsNone(runtime._standby)
+        self.assertIsNone(runtime._timer)
+
+    def test_kept_graph_is_evicted_by_pressure_and_watcher_cannot_clear_replacement(self):
+        runtime = self.start("2")
+        with patch.dict(os.environ, VC_HYBRID_RTX_VRAM="keep"), patch.object(threading.Timer, "start"):
+            runtime._remember(("old",), headroom=lambda: False)
+            stale = runtime._timer
+            runtime._remember(("new",), chunk=45, headroom=lambda: False)
+            stale.function()
+            runtime.expire_standby(time.monotonic()+60)
+            self.assertEqual(runtime._standby[3], ("new",))
+            with patch.dict("sys.modules", torch=unittest.mock.Mock()) as modules:
+                runtime._timer.function()
+                modules["torch"].cuda.empty_cache.assert_called_once()
+            self.assertIsNone(runtime._timer)
+            self.assertIsNone(runtime._standby)
+        runtime.close()
+
+    def test_prediction_never_overrides_an_active_stream_or_old_slot_epoch(self):
+        runtime = self.start("2")
+        runtime.capabilities["hybridPredict"] = True
+        transport = Transport(runtime, "local")
+        hint = "2:"+runtime.epoch+":cuda-all:60:240000:4080"
+        with patch.object(runtime, "select") as select, patch.object(runtime, "allows_profile", return_value=True):
+            transport._predict(0, hint.replace(runtime.epoch, "0"*32))
+            transport.writer, transport.epoch = 3, "live"
+            transport._predict(2, hint)
+            transport._predict(3, hint)
+            select.assert_not_called()
+            transport._predict(4, hint)
+            select.assert_called_once()
+            self.assertTrue(select.call_args.kwargs["preview"])
+            self.assertEqual(select.call_args.kwargs["chunk"], 60)
+            self.assertEqual(transport.epoch, "live")
+        transport.close()
 
     def test_slot_mutated_during_warmup_keeps_old_engine(self):
         runtime = self.start("2")

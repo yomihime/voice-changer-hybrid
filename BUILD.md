@@ -21,6 +21,12 @@ Check out this repository as `hybrid` under a matching Windows x64 Voice Changer
 
 ### TensorRT-RTX · Windows x64
 
+最高品質 A（`cuda-all`）では、3 段とも TF32 を無効にしてコンパイルします。追加推論を 10 秒にすると、200 ms ブロックでデコーダーの入力は 1,016 フレームになります。高品質 E とはコンパイル済みのグラフを分けています。
+
+超级质量 A（`cuda-all`）的三个阶段都在编译时关闭 TF32。200 ms 分块配合 10 秒额外推理时，解码器接收 1,016 帧。编译缓存与质量 E 分开。
+
+Ultra Quality A (`cuda-all`) disables TF32 when compiling all three stages. With 200 ms blocks and 10 seconds of extra inference, the decoder receives 1,016 frames. A and E use separate compiled plans.
+
 200 ms のブロックでは、音声の特徴抽出と音高推定を並列に実行し、デコーダーは特徴抽出後の作業領域を再利用します。インデックス検索中は段階ごとに処理します。Worker 単体で比較するときは `VC_HYBRID_RTX_PIPELINE=0` で従来の実行方式に戻せます。
 
 200 ms 分块下，内容和音高并行计算，解码器复用内容提取完成后的工作区。索引检索期间使用分阶段推理。独立运行 Worker 时可用 `VC_HYBRID_RTX_PIPELINE=0` 恢复原路径。
@@ -38,6 +44,12 @@ Hybrid 1.19 対応の Server で `torch-rtx-cuda` を選びます。選択した
 选择 `torch-rtx-cuda` 会同时安装 PyTorch CUDA。用 `torch-rtx-all` 可另外保留 ONNX Runtime CUDA 和 OpenVINO。仅加载本机生成的编译缓存，目录为数据目录下的 `cache/tensorrt-rtx`，容量上限 2 GiB。
 
 Choose `torch-rtx-cuda` to install the accelerator alongside PyTorch CUDA. Use `torch-rtx-all` to retain ONNX Runtime CUDA and OpenVINO too. The worker keeps up to 2 GiB of locally compiled plans and runtime caches in `cache/tensorrt-rtx` under its data directory.
+
+TensorRT-RTX のディスクキャッシュは既定で有効です。システムメモリへの保存は既定でオフです。変更するにはサービスを停止し、Server の推論設定を開きます。
+
+TensorRT-RTX 默认开启磁盘缓存，关闭系统内存缓存。要修改设置，请先停止服务，打开 Server 的「推理策略」。
+
+TensorRT-RTX caches compiled plans on disk by default. Its system RAM cache is off by default. Stop the service before changing cache settings in Server.
 
 <a id="torch-cuda"></a>
 ### PyTorch CUDA · RVC v2 PTH
@@ -249,11 +261,11 @@ python -m hybrid.tests.benchmark_wake voice.hybrid.onnx pretrain speech.wav --bl
 | `VC_HYBRID_OV_CACHE_DIR` | 専用の絶対パス | 本机私有缓存绝对路径 | Absolute path to a private local cache directory |
 | `VC_HYBRID_OV_CACHE_MB` | 容量の目安、既定 1024 MiB | 缓存容量目标，默认 1024 MiB | Cache budget in MiB, default 1024 |
 
-永続キャッシュは初期設定で無効です。コンパイル済みモデルを含むため、共有先や同期先は使わないでください。削除するときは Worker を終了し、保存先の設定を維持したまま次を実行します。
+OpenVINO の永続キャッシュは初期設定で無効です。コンパイル済みモデルを含むため、共有先や同期先は使わないでください。削除するときは Worker を終了し、保存先の設定を維持したまま次を実行します。
 
-磁盘缓存默认关闭，包含编译后的模型。请使用私有目录，避开共享与同步文件夹。清理前先停止 Worker，保留缓存路径设置，再执行下方命令。
+OpenVINO 磁盘缓存默认关闭，包含编译后的模型。请使用私有目录，避开共享与同步文件夹。清理前先停止 Worker，保留缓存路径设置，再执行下方命令。
 
-Disk caching is off by default. Cached data includes compiled models. Avoid shared or synced storage. Stop the Worker and keep the cache path set before clearing it.
+OpenVINO disk caching is off by default. Cached data includes compiled models. Avoid shared or synced storage. Stop the Worker and keep the cache path set before clearing it.
 
 ```powershell
 python -m hybrid.ov_gpu --clear-cache
@@ -262,7 +274,7 @@ python -m hybrid.ov_gpu --clear-cache
 ### 別の場所から · 独立检出 · Separate checkout
 
 ```powershell
-python build.py dist/hybrid-1.18.0-rc.2 --host E:\src\voice-changer
+python build.py dist/hybrid-1.19.0-rc.1 --host E:\src\voice-changer
 ```
 
-`VERSION` → `rvc-hybrid-engine-1.18.0-rc.2-windows-x64-cpu.zip` + `SHA256SUMS`
+`VERSION` → `rvc-hybrid-engine-1.19.0-rc.1-windows-x64-cpu.zip` + `SHA256SUMS`

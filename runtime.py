@@ -14,11 +14,11 @@ import numpy as np
 
 if __package__:
     from . import cuda_binding, rocm
-    from .stream import GRAPH_FRAMES, TIER_HISTORY_MS, DECODER_HISTORY, Window
+    from .stream import GRAPH_FRAMES, TIER_HISTORY_MS, DECODER_HISTORY, Window, preparation
     from .policy import PRECISION, ROUTES, parse_mix, ov_gpu, ov_half, quality_tier
 else:
     import cuda_binding, rocm
-    from stream import GRAPH_FRAMES, TIER_HISTORY_MS, DECODER_HISTORY, Window
+    from stream import GRAPH_FRAMES, TIER_HISTORY_MS, DECODER_HISTORY, Window, preparation
     from policy import PRECISION, ROUTES, parse_mix, ov_gpu, ov_half, quality_tier
 
 
@@ -661,7 +661,25 @@ class Runtime:
             if graph.front_key is not None:
                 reuse[graph.front_key] = graph.handle.front
 
+    def standby_allowed(self):
+        if not self.rtx_model or self._reason or os.environ.get("VC_HYBRID_RTX_VRAM") == "off":
+            return False
+        if __package__:
+            from . import rtx
+        else:
+            import rtx
+        return rtx.has_headroom(self.device_ids["rvc"])
+
+    def standby_graphs(self):
+        return tuple(self._graphs.values()) if self.standby_allowed() else None
+
     def reuse_from(self, active, standby):
+        if isinstance(standby, tuple):
+            # Still require a full key match in _load, including file identity,
+            # device, precision, window and capture mode. Prefer active stages.
+            if self.torch_cuda:
+                self._reuse.update({g.key: g for g in standby})
+            standby = None
         if self.torch_cuda:
             # Reuse compatible captured stages. Each graph guards its own feed
             # buffers, including when shared across independent timelines.
@@ -701,6 +719,8 @@ class Runtime:
         return self.ultra or (name == "f0" and self.mixed_pitch)
 
     def _rtx_level(self, name):
+        if self.profile == "cuda-all":
+            return "a"
         # Share the original E feature plan and FP32 pitch on E/D.
         return self.transforms.get(name) if name in ("rvc", "f0") else None
 
@@ -821,7 +841,9 @@ class Runtime:
             core = ov.Core()
             if "NPU" in ov_devices and not any(d.split(".")[0] == "NPU" for d in core.available_devices):
                 raise RuntimeError("No physical NPU reported by OpenVINO. Select the cpu profile to use CPU.")
-        for name, device in devices.items():
+        for position, (name, device) in enumerate(devices.items()):
+            preparation.local.count = (position, len(devices))
+            preparation.step("stage", name)
             frames = self._stage_frames(name, front_frames)
             start = perf_counter()
             path = self.paths[name]
@@ -933,6 +955,8 @@ class Runtime:
             self._sessions[name] = run
             self._stages[name] = dict(info, init_ms=1000 * (perf_counter() - start), runs=0, reused=hit)
         self.frames = front_frames
+        preparation.local.count = (len(devices), len(devices))
+        preparation.step("warm")
 
     def configure(self, frames, decoder_frames=None, pitch_frames=None, waveform_frames=None):
         if pitch_frames is None:

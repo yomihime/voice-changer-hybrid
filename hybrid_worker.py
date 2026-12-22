@@ -13,13 +13,13 @@ from uuid import uuid4
 
 if __package__:
     from . import rocm
-    from .policy import parse_mix
-    from .stream import BLOCKS
+    from .policy import parse_mix, rtx_cache_value
+    from .stream import BLOCKS, Window, preparation
     from .policy import Policy, RUNTIMES, uses_precision, beatrice_profiles, describe_beatrice
 else:
     import rocm
-    from policy import parse_mix
-    from stream import BLOCKS
+    from policy import parse_mix, rtx_cache_value
+    from stream import BLOCKS, Window, preparation
     from policy import Policy, RUNTIMES, uses_precision, beatrice_profiles, describe_beatrice
 
 
@@ -93,6 +93,12 @@ class Runtime:
         pth = not self.shared and (self.policy.torch_cuda or bool(library.checkpoint_exporter()))
         self.capabilities = {
             "audioEpoch": True, "hybridContext": True, "hybridMultiBlockFade": True,
+            "hybridWindow": self.policy.enabled and not self.shared,
+            "hybridPredict": self.policy.enabled and self.root_runtime is self
+                             and self.policy.torch_cuda and os.environ.get("VC_HYBRID_PITCH_BATCH") != "1"
+                             and os.environ.get("VC_HYBRID_VARIANT", "").startswith("torch-rtx-")
+                             and os.environ.get("VC_HYBRID_RTX_VRAM") != "off"
+                             and os.environ.get("VC_HYBRID_PREDICT", "1") != "0",
             "hybridLongContext": True, "hybridWideWindows": True, "hybridRvcV2": True, "hybridPthImport": pth,
             "modelFormats": {"RVC": ["onnx", "pth"] if pth else ["onnx"] if library.CAN_IMPORT else []},
             "coverUpload": library.CAN_UPLOAD_ICON and not self.shared,
@@ -279,13 +285,44 @@ class Runtime:
                 self._timer.cancel()
                 self._timer = None
 
-    def _remember(self, graph):
+    def _remember(self, graph, *, chunk=None, headroom=None):
         if graph is None:
             return
-        timer = threading.Timer(30, self.expire_standby)
+        def watch():
+            # Check only while a GPU standby exists. A stale watcher can never
+            # discard a replacement. No polling on the audio thread.
+            while self._timer is timer:
+                if time.monotonic() >= deadline or not headroom():
+                    with self._cache_lock:
+                        if self._timer is not timer:
+                            return
+                        saved, self._standby, self._timer = self._standby, None, None
+                    # Drop private pools before returning allocator pages to the driver.
+                    del saved
+                    try:
+                        import torch
+                        torch.cuda.empty_cache()
+                    except (ImportError, RuntimeError, OSError):
+                        pass
+                    return
+                if timer.finished.wait(1):
+                    return
+
+        if headroom:
+            mode = os.environ.get("VC_HYBRID_RTX_VRAM")
+            if mode == "off":
+                return
+            seconds = rtx_cache_value("VRAM_SECONDS", 5, 3600, 30)
+            deadline = float("inf") if mode == "keep" else time.monotonic() + seconds
+            timer = threading.Timer(1, watch)
+        else:
+            deadline = time.monotonic() + 30
+            timer = threading.Timer(30, self.expire_standby)
         timer.daemon = True
         with self._cache_lock:
-            self._standby = self.slot, self.chunk, time.monotonic() + 30, graph
+            if self._timer:
+                self._timer.cancel()
+            self._standby = self.slot, chunk or self.chunk, deadline, graph
             self._timer = timer
         try:
             timer.start()
@@ -337,7 +374,22 @@ class Runtime:
             self.times.clear()
         _close(previous)
 
-    def select(self, number, *, chunk=None, profile=None, options=None, change=None, preference=None):
+    def predict(self, number, epoch, value):
+        if (not self.capabilities["hybridPredict"] or self.beatrice or self.error
+                or number != self.slot or epoch != self.epoch or not self.engine):
+            return False
+        pref, profile = self.selection("hybridWindow", value)
+        _, _, size, extra, fade = value.split(":")
+        chunk = int(size)
+        options = replace(self.options, extra=int(extra), overlap=int(fade))
+        if (pref != "auto" or not self.allows_profile(profile)
+                or (profile == self.profile and self.preference == pref and chunk == self.chunk
+                    and options.extra == self.options.extra)):
+            return False
+        return self.select(number, chunk=chunk, profile=profile, options=options, preference=pref, preview=True)
+
+    @preparation.track
+    def select(self, number, *, chunk=None, profile=None, options=None, change=None, preference=None, preview=False):
         slot = self.slots[number]
         if self.catalog.read_slot(self.root, number) != slot:
             raise ValueError("Slot changed on disk")
@@ -356,7 +408,10 @@ class Runtime:
         key = change[0] if change else self._key_for(slot)
         selected = self.policy.compatible(slot, profile or self.profile, preference, embedder=key)
         direct = selected == "torch" or bool(route and route[0][2] == "ROCm" and rocm.use_hip() and slot.checkpoint)
+        if preview and (selected != "torch" or slot.needs_export or key or not self.capabilities["hybridPredict"]):
+            return False
         if slot.needs_export and not direct:
+            preparation.step("convert")
             slot = self.slots[number] = self.catalog.materialize(self.root, slot)
         # A shape change recompiles the sessions. Keep the last working engine
         # intact until the replacement has run a complete block.
@@ -392,6 +447,15 @@ class Runtime:
                                      profile=profile or self.profile, index=slot.index)
         try:
             candidate.embedder_key = key
+            if preview:
+                if __package__:
+                    from . import rtx
+                else:
+                    import rtx
+                if (not rtx.eligible(candidate.runtime, preference, slot)
+                        or not rtx.has_headroom(candidate.runtime.device_ids["rvc"], reserve=True)):
+                    _close(candidate)
+                    return False
             if key:
                 candidate.runtime.paths["vec"] = self.embedders[key]
             if self.policy.enabled:
@@ -412,16 +476,22 @@ class Runtime:
                 try:
                     if rtx.eligible(candidate.runtime, preference, slot):
                         if slot.needs_export:
+                            preparation.step("convert")
                             slot = self.slots[number] = self.catalog.materialize(self.root, slot)
                         candidate.runtime.rtx_model = slot.model
                         candidate.warmup((chunk or self.chunk) * 128, options)
                         accelerated = True
                 except Exception as exc:
+                    if preview:
+                        raise
                     # Only preparation can retry. Never replay a live audio packet.
                     print("TensorRT-RTX unavailable, using PyTorch CUDA:", type(exc).__name__, file=sys.stderr)
                     candidate.runtime.close()
                     candidate.runtime.rtx_model = None
                     candidate._frames = None
+            if preview and not accelerated:
+                _close(candidate)
+                return False
             if not accelerated:
                 candidate.warmup((chunk or self.chunk) * 128, options)
             candidate.reset()
@@ -435,7 +505,20 @@ class Runtime:
         except Exception:
             _close(candidate)
             raise
-        if reusable and not self.parallel and not profile and (number != self.slot or chunk):
+        if preview:
+            try:
+                graphs = candidate.runtime.standby_graphs()
+                self._remember(graphs, chunk=chunk, headroom=candidate.runtime.standby_allowed)
+                return bool(graphs)
+            finally:
+                _close(candidate)
+        if (reusable and profile and profile != self.profile and number == self.slot
+                and chunk == self.chunk and options.extra == self.options.extra
+                and self is self.root_runtime and getattr(getattr(candidate, "runtime", None), "rtx_model", None)):
+            # Keep one previous RTX preset briefly, never its audio history.
+            self._remember(previous.runtime.standby_graphs(), headroom=previous.runtime.standby_allowed)
+        elif (reusable and not self.parallel and not profile and (number != self.slot or chunk)
+              and not getattr(getattr(previous, "runtime", None), "rtx_model", None)):
             self._remember(previous.decoder())
         self.clear_routes()
         if profile:
@@ -516,7 +599,11 @@ class Runtime:
 
     def selection(self, key, value):
         pref, profile = self.preference, self.profile
-        if key == "hybridRuntime":
+        if key == "hybridWindow":
+            pref, name, chunk, extra, overlap = value.split(":")
+            profile = name or profile
+            Window(int(chunk) * 128, int(extra), int(overlap))
+        elif key == "hybridRuntime":
             pref = value
         elif ":" in value:
             pref, profile = value.split(":", 1)
@@ -536,17 +623,25 @@ class Runtime:
             return
         if self.beatrice and key not in ("modelSlotIndex", "tran", "dstId", "serverReadChunkSize"):
             raise ValueError("RVC control unavailable for Beatrice")
-        if key in ("hybridRuntime", "hybridProfile"):
+        if key in ("hybridRuntime", "hybridProfile", "hybridWindow"):
             pref, profile = self.selection(key, value)
             if (self.shared or not self.policy.enabled or not self.policy.permits(self, profile)
                     or self.engine is None):
                 raise ValueError("Profile not permitted")
-            if profile != self.profile or pref != self.preference:
-                self.select(self.slot, chunk=self.chunk, profile=profile, preference=pref)
+            chunk, options = self.chunk, self.options
+            explicit = key == "hybridProfile"
+            if key == "hybridWindow":
+                _, name, size, extra, overlap = value.split(":")
+                explicit = bool(name)
+                chunk = int(size)
+                options = replace(options, extra=int(extra), overlap=int(overlap))
+            if (profile != self.profile or pref != self.preference or chunk != self.chunk
+                    or options != self.options):
+                self.select(self.slot, chunk=chunk, profile=profile, preference=pref, options=options)
                 self.epoch = uuid4().hex
                 self.count = self.failures = 0
                 self.times.clear()
-            if key == "hybridProfile":
+            if explicit:
                 self.auto_quality = False
             self.publish()
             return
@@ -743,7 +838,7 @@ def configure_cuda_workspace():
 
 
 def main():
-    # Keep the single startup reply separate even from native writes to fd 1.
+    # Only the negotiated IPC producer may write to the original pipe.
     reply = os.fdopen(os.dup(1), "w", encoding="ascii")
     os.dup2(2, 1)
     config = json.loads(sys.stdin.buffer.readline(16384))
@@ -751,6 +846,15 @@ def main():
         raise SystemExit("Unsupported Host IPC")
     if sys.platform == "win32":
         join_job(config["job"])
+    if config.get("preparation_v1") is True:
+        def report(phase, stage="", done=0, total=0):
+            try:
+                reply.write(json.dumps(dict(preparation=phase, stage=stage, done=done, total=total)) + "\n")
+                reply.flush()
+            except (OSError, ValueError):
+                preparation.send = None
+        preparation.send = report
+        report("runtime")
     configure_cuda_workspace()
 
     import uvicorn
@@ -769,6 +873,8 @@ def main():
 
     fallback = os.environ.get("VC_HYBRID_FALLBACK") == "cpu" and "VC_HYBRID_POLICY" not in os.environ
     factory = partial(Engine, fallback="cpu") if fallback else Engine
+    if preparation.send:
+        preparation.send("load")
     runtime = Runtime(Path.cwd(), Path(config["pretrain_dir"]), os.environ.get("VC_HYBRID_PROFILE", "cpu"),
                       os.environ.get("VC_HYBRID_SLOT"), factory, Options)
     # On Windows the first FAISS DLL load on a lane thread can block while
@@ -794,12 +900,15 @@ def main():
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen()
-            with reply:
-                print(json.dumps({"ipc_version": 1, "engine_id": ENGINE_ID, "pid": os.getpid(),
-                                  "port": listener.getsockname()[1]}), file=reply)
+            print(json.dumps({"ipc_version": 1, "engine_id": ENGINE_ID, "pid": os.getpid(),
+                              "port": listener.getsockname()[1]}), file=reply, flush=True)
+            if not preparation.send:
+                reply.close()
             server.run(sockets=[listener])
     finally:
         transport.close()
+        preparation.send = None
+        reply.close()
 
 
 if __name__ == "__main__":

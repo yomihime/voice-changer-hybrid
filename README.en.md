@@ -4,9 +4,11 @@
 
 Hybrid turns your speech into the voice you choose in [Voice Changer](https://github.com/yomihime/voice-changer). Found a voice you like? Take a peek at the end of its filename to get started.
 
-**Hybrid 1.19.0-rc.1 and later** prefer **TensorRT-RTX** on compatible RTX GPUs when you pair Auto with Quality E, Balanced D or Performance F. For RTX 20 series or non-RTX NVIDIA GPUs, choose **PyTorch CUDA** if the build supports your card. The published RC2 still uses PyTorch CUDA.
+**Hybrid 1.19.0-rc.1** requires Client 1.0.0-rc.2 or later. For the new features, update to [Desktop RC 3](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0-rc.3) and select Hybrid, **TensorRT-RTX** and **PyTorch CUDA** in Server’s Components tab. RTX acceleration requires a compatible Ampere or newer RTX GPU. For RTX 20 series and other NVIDIA cards, use a compatible PyTorch CUDA build.
 
-Choose Auto with Quality E, Balanced D or Performance F in Client. Hybrid prioritizes TensorRT-RTX for standard 48 kHz RVC v2 PTH voices with F0, the default embedder, CUDA Graph enabled and pitch batching off. The first run converts and compiles a copy, keeping your PTH. Later runs reuse the cache. If preparation fails, Hybrid falls back to PyTorch CUDA. Select PyTorch CUDA manually to run the original PTH directly.
+In Client, Auto prioritizes TensorRT-RTX with Ultra Quality A, Quality E, Balanced D or Performance F for standard 48 kHz RVC v2 PTH voices with F0. Use the default embedder with CUDA Graph on and pitch batching off. A supports up to 10 seconds of extra inference history.
+
+The first run converts and compiles a copy, keeping your original PTH. Later runs reuse the local cache. If preparation fails, Hybrid falls back to PyTorch CUDA. You can also select PyTorch CUDA to read the PTH directly.
 
 Hybrid RVC uses GPU memory more efficiently and reduces work on the CPU and Intel integrated graphics. During sustained silence, Hybrid pauses some calculations and keeps the audio history needed when speech resumes.
 

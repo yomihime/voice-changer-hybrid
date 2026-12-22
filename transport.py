@@ -21,13 +21,13 @@ from starlette.responses import JSONResponse, Response
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 if __package__:
-    from .stream import BLOCKS
-    from .policy import gpu_ids
+    from .stream import BLOCKS, preparation
+    from .policy import RTX_PROFILES, gpu_ids
     from .library import Library
     from .scheduling import Scheduler, Window
 else:
-    from stream import BLOCKS
-    from policy import gpu_ids
+    from stream import BLOCKS, preparation
+    from policy import RTX_PROFILES, gpu_ids
     from library import Library
     from scheduling import Scheduler, Window
 
@@ -79,7 +79,7 @@ class Stream:
             self.writer, self.lease, self.epoch = writer, lease, None
             if setting is not None:
                 try:
-                    if setting[0] in ("hybridProfile", "hybridRuntime"):
+                    if setting[0] in ("hybridProfile", "hybridRuntime", "hybridWindow"):
                         pref, profile = self.runtime.selection(*setting)
                         if (self.pool or not (self.runtime.policy.enabled or self.runtime.beatrice)
                                 or not self.runtime.allows_profile(profile)):
@@ -251,6 +251,11 @@ class Transport(Stream):
         self.last_writer = {str(i): 0 for i in range(runtime.max_lanes)}
         self.resident = set()
         self._warm_timer = None
+        self._predicting = None
+        self._closed = False
+        self._warm_cancel = threading.Event()
+        self._warm_after = 0.
+        self._warm_limit = time.monotonic() + 60
         if defer_profiles and runtime.policy.warm and runtime.status.get("shared_capacity"):
             # The default route is already usable. Keep pinned voices available,
             # but let an exclusive client restore its actual block shape before
@@ -263,11 +268,33 @@ class Transport(Stream):
         else:
             self.prepare()
 
+    def _predict(self, writer, hint):
+        # A late hint must never run alongside a new writer or a live lane.
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            if self._closed or self.lanes or writer < self.writer or (writer == self.writer and self.epoch):
+                return
+            slot, epoch, profile, chunk, extra, fade = hint.split(":")
+            if profile not in RTX_PROFILES or self.pool_status(switching=True, profile=profile)["reason"]:
+                return
+            self.runtime.predict(int(slot), epoch, f"auto:{profile}:{chunk}:{extra}:{fade}")
+        except Exception as exc:
+            # A subsequent explicit request validates and reports its own result.
+            print(f"Hybrid prediction skipped ({type(exc).__name__})", file=sys.stderr)
+        finally:
+            self.lock.release()
+
     def _warm_idle(self):
         # Serialize graph construction with configuration, admission and close.
         # Never compile alongside live audio. First shared admission completes
         # any remaining prewarm synchronously before admitting another writer.
         for item in self.runtime.policy.warm:
+            # Wait outside the configuration lock. An exclusive start cancels
+            # the wait, while shared admission explicitly prepares its routes.
+            while (delay := self._warm_after - time.monotonic()) > 0:
+                if self._warm_cancel.wait(delay):
+                    return
             with self.lock:
                 if (self._warm_timer is None or self.writer or self.lanes or self.epoch
                         or not self.runtime.prepare_needed):
@@ -282,6 +309,7 @@ class Transport(Stream):
         # Signal before taking the configuration lock. If a route is already
         # compiling, a waiting client should never wait for the next one too.
         timer, self._warm_timer = self._warm_timer, None
+        self._warm_cancel.set()
         if timer is not None:
             timer.cancel()
 
@@ -296,7 +324,7 @@ class Transport(Stream):
         if not base.policy.enabled:
             return profile
         actual = base.policy.compatible(voice, profile, preference, embedder=base._key_for(voice))
-        if (actual == "torch" and profile in ("cuda-all-e", "cuda-all-d", "cuda-all-f")
+        if (actual == "torch" and profile in RTX_PROFILES
                 and os.environ.get("VC_HYBRID_VARIANT", "").startswith("torch-rtx-")):
             # Explicit PyTorch must not inherit an automatically accelerated lane.
             if profile != base.profile or preference != base.preference or actual != base.effective:
@@ -307,6 +335,7 @@ class Transport(Stream):
                 return f"{actual}:{profile}"
         return profile
 
+    @preparation.track
     def prepare(self):
         """Load only operator-selected resources while no other writer is live."""
         base = self.runtime
@@ -319,6 +348,7 @@ class Transport(Stream):
             if not self._prepare_profile(item):
                 break
 
+    @preparation.track
     def _prepare_profile(self, item):
         base = self.runtime
         pref, _, name = item.rpartition(":")
@@ -525,6 +555,7 @@ class Transport(Stream):
             return JSONResponse({"info": stream.runtime.info, "status": stream.runtime.status})
 
     def close(self):
+        self._closed = True
         self._stop_warmup()
         with self.lock:
             for lane in tuple(self.lanes):
@@ -553,6 +584,20 @@ class Transport(Stream):
             return await Response(status_code=403)(scope, receive, send)
         try:
             path = scope["path"]
+            if path == "/_vcc/predict":
+                writer = writer_id(headers)
+                if (lane or scope["method"] != "POST" or headers.get("x-vcc-control") != "predict"
+                        or writer is None or self._closed or not self.runtime.capabilities.get("hybridPredict")):
+                    return await Response(status_code=403)(scope, receive, send)
+                if self._predicting is not None and not self._predicting.done():
+                    return await Response(status_code=409)(scope, receive, send)
+                self._predicting = asyncio.create_task(
+                    asyncio.to_thread(self._predict, writer, headers.get("x-vcc-preset", "")))
+                return await Response(status_code=202)(scope, receive, send)
+            if self._warm_timer is not None and not lane and path == "/info" and scope["method"] == "GET":
+                # The Client is reading the model to choose its actual window.
+                # Status polling must not defer configured warmup indefinitely.
+                self._warm_after = min(time.monotonic() + 30, self._warm_limit)
             slot = None
             preference = headers.get("x-vcc-runtime")
             if preference is not None and (path != "/_vcc/session/open" or len(headers.getlist("x-vcc-runtime")) != 1):
