@@ -161,7 +161,8 @@ class Worker(unittest.TestCase):
             self.assertNotIn("stream", runtime.info["pipelineInfo"])
 
     @patch.dict(os.environ, VC_HYBRID_POLICY="111", VC_HYBRID_WARM_PROFILES="")
-    def test_atomic_profile_window_validates_before_single_warmup(self):
+    @patch("hybrid.policy.installed_runtimes", return_value=("openvino",))
+    def test_atomic_profile_window_validates_before_single_warmup(self, _installed):
         rt = self.start("6")
         self.assertTrue(rt.info["clientCapabilities"]["hybridWindow"])
         rt.update("tran", "11")

@@ -4,9 +4,9 @@
 
 Hybrid 是 [Voice Changer](https://github.com/yomihime/voice-changer) 的实时变声引擎。手里有喜欢的音色了？看一眼文件名末尾的 PTH、ONNX 或 ZIP，就知道从哪里开始啦。
 
-**Hybrid 1.19.0-rc.1** 要求 Client 1.0.0-rc.2 或更高版本。要使用新功能，先更新到 [Desktop RC 3](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0-rc.3)，再到 Server「组件」选择 Hybrid、**TensorRT-RTX** 和 **PyTorch CUDA**。RTX 加速适用于兼容的 Ampere 及更新架构。RTX 20 系等显卡请选兼容的 PyTorch CUDA。
+**Hybrid 1.19.0-rc.2** 要求 Client 1.0.0-rc.2 或更高版本。要使用新功能，先更新到 [Desktop RC 4](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0-rc.4)，再到 Server「组件」选择 Hybrid、**TensorRT-RTX** 和 **PyTorch CUDA**。RTX 加速适用于兼容的 Ampere 及更新架构。RTX 20 系等显卡请选兼容的 PyTorch CUDA。
 
-在 Client 选「自动」搭配超级质量 A、质量 E、均衡 D 或性能 F，优先使用 TensorRT-RTX。适用于 48 kHz、带 F0 的标准 RVC v2 PTH。请使用默认嵌入器，开启 CUDA Graph，关闭音高微批。A 档的额外推理时间最长可设为 10 秒。
+在 Client 选「自动」搭配超级质量 A、质量 E、均衡 D、性能 F 或超级性能 G，优先使用 TensorRT-RTX。适用于 48 kHz、带 F0 的标准 RVC v2 PTH。请使用默认嵌入器，开启 CUDA Graph，关闭音高微批。A 档的额外推理时间最长可设为 10 秒。
 
 首次运行会保留原始 PTH，转换和编译后复用本机缓存。准备失败时会回到 PyTorch CUDA。也可以手选 PyTorch CUDA，直接读取原始 PTH。
 

@@ -22,12 +22,12 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 if __package__:
     from .stream import BLOCKS, preparation
-    from .policy import RTX_PROFILES, gpu_ids
+    from .policy import rtx_preset, gpu_ids
     from .library import Library
     from .scheduling import Scheduler, Window
 else:
     from stream import BLOCKS, preparation
-    from policy import RTX_PROFILES, gpu_ids
+    from policy import rtx_preset, gpu_ids
     from library import Library
     from scheduling import Scheduler, Window
 
@@ -276,7 +276,7 @@ class Transport(Stream):
             if self._closed or self.lanes or writer < self.writer or (writer == self.writer and self.epoch):
                 return
             slot, epoch, profile, chunk, extra, fade = hint.split(":")
-            if profile not in RTX_PROFILES or self.pool_status(switching=True, profile=profile)["reason"]:
+            if not rtx_preset(profile) or self.pool_status(switching=True, profile=profile)["reason"]:
                 return
             self.runtime.predict(int(slot), epoch, f"auto:{profile}:{chunk}:{extra}:{fade}")
         except Exception as exc:
@@ -324,7 +324,7 @@ class Transport(Stream):
         if not base.policy.enabled:
             return profile
         actual = base.policy.compatible(voice, profile, preference, embedder=base._key_for(voice))
-        if (actual == "torch" and profile in RTX_PROFILES
+        if (actual == "torch" and rtx_preset(profile)
                 and os.environ.get("VC_HYBRID_VARIANT", "").startswith("torch-rtx-")):
             # Explicit PyTorch must not inherit an automatically accelerated lane.
             if profile != base.profile or preference != base.preference or actual != base.effective:

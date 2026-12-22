@@ -15,11 +15,11 @@ import numpy as np
 if __package__:
     from . import cuda_binding, rocm
     from .stream import GRAPH_FRAMES, TIER_HISTORY_MS, DECODER_HISTORY, Window, preparation
-    from .policy import PRECISION, ROUTES, parse_mix, ov_gpu, ov_half, quality_tier
+    from .policy import PRECISION, ROUTES, parse_mix, ov_gpu, ov_half, quality_tier, rtx_preset
 else:
     import cuda_binding, rocm
     from stream import GRAPH_FRAMES, TIER_HISTORY_MS, DECODER_HISTORY, Window, preparation
-    from policy import PRECISION, ROUTES, parse_mix, ov_gpu, ov_half, quality_tier
+    from policy import PRECISION, ROUTES, parse_mix, ov_gpu, ov_half, quality_tier, rtx_preset
 
 
 PROFILES = {
@@ -190,13 +190,13 @@ def _stateless(model):
     return all(op.get_type_name() not in unsafe for op in model.get_ordered_ops())
 
 
-def _tail_graph(path, frames, waveform_frames, *, crop_stages=False, precise_cuts=None):
+def _tail_graph(path, frames, waveform_frames, *, crop_stages=False, precise_cuts=None, fast=False):
     if __package__:
         from .precision import waveform_tail
     else:
         from precision import waveform_tail
     source, _ = cuda_binding.specialize(path, "rvc", frames, input_shapes, True)
-    return waveform_tail(source, waveform_frames, crop_stages=crop_stages, precise_cuts=precise_cuts)
+    return waveform_tail(source, waveform_frames, crop_stages=crop_stages, precise_cuts=precise_cuts, fast=fast)
 
 
 def _openvino(core, name, path, frames, device, *, half=False, waveform_frames=None, mixed=None):
@@ -230,15 +230,20 @@ def _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed=N
         raise ValueError("OpenVINO GPU or requested precision unavailable")
 
     crop_stages = device != "NPU" and os.environ.get("VC_HYBRID_TRIM_RESIDUALS", "1") != "0"
+    # Only the 200 ms, 48 kHz path with the full 400 ms synthesis margin
+    # has been checked. waveform_tail also proves the receptive field on
+    # the actual model. Leave mixed-precision rewrites on the original plan.
+    cuts = (20, 25, 25, 25) if crop_stages and waveform_frames == 60 and not mixed else None
 
     def cache_key():
         k = _graph_key(name, device, path, frames, mixed or ("h" if half else None))
-        return (*k, waveform_frames, tile, crop_stages) if name == "rvc" else k
+        return (*k, waveform_frames, tile, crop_stages, cuts) if name == "rvc" else k
 
     key = None
     if is_gpu and os.name == "nt" and "VC_HYBRID_POLICY" in os.environ:
         key = cache_key()
-    source = _tail_graph(path, frames, waveform_frames, crop_stages=crop_stages) if waveform_frames else path
+    source = (_tail_graph(path, frames, waveform_frames, crop_stages=crop_stages, precise_cuts=cuts)
+              if waveform_frames else path)
     if mixed:
         if __package__:
             from .precision import convert
@@ -405,8 +410,29 @@ def _ort(name, path, frames, device, cuda_dll_dir, stream=None, *, acceleration=
     return _session(*args, fuse=False)
 
 
+def _available_cpus():
+    """Respect the worker's process affinity, including on bundled Python 3.12."""
+    total = os.cpu_count() or 1
+    try:
+        if hasattr(os, "sched_getaffinity"):
+            return min(total, len(os.sched_getaffinity(0)) or total)
+        if sys.platform == "win32":
+            import ctypes
+            kernel = ctypes.windll.kernel32
+            process, system = ctypes.c_size_t(), ctypes.c_size_t()
+            if kernel.GetProcessAffinityMask(ctypes.c_void_p(-1), ctypes.byref(process), ctypes.byref(system)):
+                return min(total, process.value.bit_count() or total)
+    except (OSError, AttributeError):
+        pass
+    return total
+
+
 def _cpu_threads(name):
-    return 6 if (os.cpu_count() or 1) >= 12 and name in ("rvc", "vec") else 4
+    available = _available_cpus()
+    # The decoder runs after both front ends and can use their entire
+    # budget. Do not demote a six-core affinity mask to a four-thread pool.
+    large = (os.cpu_count() or 1) >= 12
+    return min(available, 6 if large and name in ("rvc", "vec") else 4)
 
 
 def open_ort_session(name, source, device, cuda_dll_dir=None, stream=None, acceleration="", device_id=0, *, tf32=None):
@@ -613,6 +639,8 @@ class Runtime:
             if tier:
                 self.history = TIER_HISTORY_MS[tier] * 48
         self.index_tier = tier
+        self.responsive_rms = tier == "A"
+        self.focused_rms = tier in ("E", "D")
         self.short_pitch_tier = tier if short_pitch_enabled(tier) else None
         self.cuda_dll_dir = cuda_dll_dir or os.environ.get("HYBRID_CUDA_DLL_DIR")
         self.parallel = os.environ.get("VC_HYBRID_PARALLEL", "") if profile == "cuda-vec" else ""
@@ -718,9 +746,20 @@ class Runtime:
     def _torch_strict(self, name):
         return self.ultra or (name == "f0" and self.mixed_pitch)
 
-    def _rtx_level(self, name):
-        if self.profile == "cuda-all":
+    def _rtx_level(self, name, frames=None):
+        preset = rtx_preset(self.profile)
+        if preset == "cuda-all":
             return "a"
+        if preset == "cuda-all-g":
+            if name == "rvc":
+                return "g"
+            if name == "vec" and frames is not None:
+                if __package__:
+                    from . import rtx
+                else:
+                    import rtx
+                if rtx.g_queries_enabled(self.paths[name], frames, self.decoder_frames, self._waveform):
+                    return "g-query"
         # Share the original E feature plan and FP32 pitch on E/D.
         return self.transforms.get(name) if name in ("rvc", "f0") else None
 
@@ -732,10 +771,10 @@ class Runtime:
                 import rtx
             source = (rtx_source or self.rtx_model) if name == "rvc" else path
             tail = self._waveform if name == "rvc" else None
-            level = self._rtx_level(name)
+            level = self._rtx_level(name, frames)
             return (*_graph_key(name, "CUDA", source, frames, None, self.device_ids[name]),
-                    "tensorrt-rtx", tail, level, rtx.trim_residuals(tail), rtx.precise_cuts(tail, level),
-                    rtx.resident_enabled(name), rtx.pipeline_enabled(self._waveform),
+                    "tensorrt-rtx", tail, level, rtx.trim_residuals(tail, level), rtx.precise_cuts(tail, level),
+                    rtx.sample_cuts(tail, level), rtx.resident_enabled(name), rtx.pipeline_enabled(self._waveform),
                     _graph_key(name, "CUDA", path, frames, None, self.device_ids[name]) if name == "rvc" else None)
         precision = self._precision(name)
         key = _graph_key(name, self.devices[name], path, frames, precision, self.device_ids.get(name),
@@ -868,7 +907,7 @@ class Runtime:
                 workspace = getattr(self._sessions.get("vec"), "workspace", None) if name == "rvc" else None
                 run, info = rtx.load_stage(sys.modules[__name__], name,
                                            self.rtx_model if name == "rvc" else path,
-                                           frames, ordinal, target.get("waveform_frames"), self._rtx_level(name),
+                                           frames, ordinal, target.get("waveform_frames"), self._rtx_level(name, frames),
                                            pipeline=rtx.pipeline_enabled(self._waveform), workspace=workspace)
                 if workspace is not None:
                     info["workspaceShared"] = run.workspace is workspace
@@ -966,7 +1005,15 @@ class Runtime:
         if (frames not in GRAPH_FRAMES or decoder_frames not in GRAPH_FRAMES or decoder_frames > frames
                 or pitch_frames not in GRAPH_FRAMES or pitch_frames > frames):
             raise ValueError("Unsupported Hybrid graph length")
-        if (not waveform_frames or waveform_frames >= decoder_frames // 480 + 8
+        # G already limits the latent window to block + 400 ms. Its local
+        # convolutions can still skip the discarded prefix on OpenVINO.
+        total = decoder_frames // 480 + 8
+        ov_decoder = self.devices["rvc"] == "CPU" or self.devices["rvc"].startswith("GPU.")
+        # If the requested context itself is shorter than the margin,
+        # decoder_frames == frames and none of its prefix may be discarded.
+        residual_only = (self.tier == "g" and ov_decoder and decoder_frames < frames
+                         and os.environ.get("VC_HYBRID_TRIM_RESIDUALS", "1") != "0")
+        if (not waveform_frames or waveform_frames > total or (waveform_frames == total and not residual_only)
                 or (self.devices["rvc"] == "CUDA" and os.environ.get("VC_HYBRID_ACCEL") != "graph")
                 or os.environ.get("VC_HYBRID_WAVEFORM_TAIL", "1") == "0"):
             waveform_frames = None
@@ -1021,10 +1068,11 @@ class Runtime:
             return True
         if "CPU" in devices and len(devices) == 2:
             return True
-        if devices == {"CPU"} and (os.cpu_count() or 1) >= 12:
-            return True
-        return (devices == {"CPU"} and (os.cpu_count() or 1) >= 8
-                and all(self._stages[k].get("runtime") == "onnxruntime" for k in ("vec", "f0")))
+        if devices != {"CPU"}:
+            return False
+        count = _available_cpus()
+        return (count >= 6 and (os.cpu_count() or 1) >= 12) or (count >= 8 and all(
+            self._stages[k].get("runtime") == "onnxruntime" for k in ("vec", "f0")))
 
     def gpu_pitch(self, feed, window, semitones, state):
         # The conditioned ORT graph overwrites the entire overlap. Use the
@@ -1153,10 +1201,11 @@ class Runtime:
             # A warm decoder can be reused by other lanes. Never bind a
             # capture to another set of front ends or another fade length.
             cache = self._graphs["rvc"].pipelines
-            key = self._sessions["vec"], self._sessions["f0"], window
+            refine = self.responsive_rms and window.local_overlap
+            key = self._sessions["vec"], self._sessions["f0"], window, refine
             self._pipeline = cache.get(key)
             if self._pipeline is None:
-                self._pipeline = rtx.Pipeline(self._sessions, window)
+                self._pipeline = rtx.Pipeline(self._sessions, window, refine=refine)
                 cache.clear()
                 cache[key] = self._pipeline
         except Exception as exc:

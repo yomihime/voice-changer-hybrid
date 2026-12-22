@@ -87,6 +87,69 @@ class PrecisionTest(unittest.TestCase):
             self.assertEqual(producers[key], next(n for n in nodes if key in n.output))
 
     @unittest.skipUnless(find_spec("onnxruntime"), "ORT not installed")
+    def test_fusion_matches_consumed_samples_and_rejects_misaligned_slice(self):
+        import onnxruntime as ort
+        from unittest.mock import patch
+        from hybrid import rtx
+        from hybrid.precision import fused_tail
+
+        node = helper.make_node
+        rng = np.random.default_rng(42)
+        for frames, mode, start in ((60, "d", 26), (40, "g", 6)):
+            nodes, weights = [], []
+            def literal(key, number):
+                nodes.append(node("Constant", [], [key], value=numpy_helper.from_array(np.array(number, np.int64))))
+                return key
+
+            def weight(key, width):
+                data = rng.standard_normal((1, 1, width), dtype=np.float32) / width
+                weights.append(numpy_helper.from_array(data, key))
+                return key
+
+            latent, noise = "/Mul_3_output_0", "/dec/Transpose_output_0"
+            x = latent
+            for i, (stride, down) in enumerate(zip((12, 10, 2, 2), (40, 4, 2, 1))):
+                up = f"/dec/ups.{i}/ConvTranspose"
+                side = f"/dec/noise_convs.{i}/Conv"
+                clip = "/dec/Slice" + (f"_{i}" if i else "")
+                a, b, c = [key + "_output_0" for key in (up, side, clip)]
+                width = 2 * down if down > 1 else 1
+                nodes.extend([
+                    node("ConvTranspose", [x, weight(up, stride*2)], [a], name=up, strides=[stride],
+                         pads=[stride//2]*2, kernel_shape=[stride*2], dilations=[1]),
+                    node("Conv", [noise, weight(side, width)], [b], name=side, strides=[down],
+                         pads=[down//2]*2, kernel_shape=[width], dilations=[1]),
+                    node("Shape", [b], [side+"_shape"]),
+                    node("Gather", [side+"_shape", literal(side+"_idx", 2)], [side+"_end"])])
+                args = [a]
+                for key, value in (("start", 0), ("end", None), ("axis", 2), ("step", 1)):
+                    item = side+"_end" if value is None else literal(clip+key, value)
+                    args.append(item+"_arg")
+                    nodes.append(node("Unsqueeze", [item, literal(item+"_axes", [0])], [args[-1]]))
+                x = f"x{i}"
+                nodes.extend([node("Slice", args, [c], name=clip),
+                              node("Add", [c, b], [x], name=f"/dec/Add_{1+3*i}")])
+            nodes.append(node("Flatten", [x], ["flat"]))
+            nodes.append(node("Gather", ["flat", literal("zero", 0)], ["audio"]))
+            inputs = {key: rng.standard_normal((1, 1, size), dtype=np.float32)
+                      for key, size in ((latent, frames), (noise, frames*480))}
+            graph = helper.make_graph(nodes, "tail", [helper.make_tensor_value_info(k, T.FLOAT, v.shape)
+                                                       for k, v in inputs.items()],
+                                      [helper.make_tensor_value_info("audio", T.FLOAT, [frames*480])], weights)
+            m = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
+            def run(data):
+                return ort.InferenceSession(data, providers=["CPUExecutionProvider"]).run(None, inputs)[0]
+            with patch.dict("os.environ", clear=True):
+                cuts = rtx.sample_cuts(frames, mode)
+            data = m.SerializeToString()
+            np.testing.assert_allclose(run(fused_tail(data, frames, cuts))[start*480:],
+                                       run(data)[start*480:], atol=1e-6)
+            first = next(n for n in m.graph.node if n.output[0] == "/dec/Slice_1start")
+            first.attribute[0].t.CopyFrom(numpy_helper.from_array(np.array(1, np.int64)))
+            with self.assertRaisesRegex(ValueError, "slice"):
+                fused_tail(m.SerializeToString(), frames, cuts)
+
+    @unittest.skipUnless(find_spec("onnxruntime"), "ORT not installed")
     def test_tail_slices_both_branches_after_full_phase(self):
         import onnxruntime as ort
 
@@ -125,7 +188,50 @@ class PrecisionTest(unittest.TestCase):
             return session.run(None, inputs)[0]
 
         full = m.SerializeToString()
+        with self.assertRaises(ValueError):
+            waveform_tail(full, 100)
+        same = run(waveform_tail(full, 100, crop_stages=True))
+        self.assertFalse(same[:22 * 480].any())
+        np.testing.assert_allclose(same[25 * 480:], run(full)[25 * 480:], atol=1e-6)
         np.testing.assert_allclose(run(waveform_tail(full, 60)), run(full)[-28800:], atol=1e-6)
+        np.testing.assert_allclose(run(waveform_tail(full, 80, fast=True)), run(full)[-38400:], atol=1e-6)
+        for frames, crop in ((20, False), (40, False), (80, True), (82, False)):
+            with self.assertRaises(ValueError):
+                waveform_tail(full, frames, crop_stages=crop, fast=True)
+        short = onnx.load_from_string(full)
+        for port in short.graph.input:
+            if port.name == "feats":
+                port.type.tensor_type.shape.dim[1].dim_value = 60
+            if port.name == "pitchf":
+                port.type.tensor_type.shape.dim[2].dim_value = 60 * 480
+        short.graph.output[0].type.tensor_type.shape.dim[0].dim_value = 60 * 480
+        small = short.SerializeToString()
+
+        def fast_pcm(data):
+            feed = dict(inputs, feats=inputs["feats"][:, -60:], pitchf=inputs["pitchf"][:, :, -60 * 480:])
+            return ort.InferenceSession(data, providers=["CPUExecutionProvider"]).run(None, feed)[0]
+
+        reference = fast_pcm(waveform_tail(small, 40, fast=True))
+        kwargs = dict(crop_stages=True, fast=True, precise_cuts=(0, 5, 5, 5))
+        result = fast_pcm(waveform_tail(small, 40, **kwargs))
+        self.assertFalse(result[:5 * 480].any())
+        np.testing.assert_array_equal(result[6 * 480:], reference[6 * 480:])
+        with self.assertRaises(ValueError):
+            waveform_tail(small, 40, fast=True, crop_stages=True, precise_cuts=(20, 25, 25, 25))
+        # The second upsampler would need 20 ms of left context after a
+        # 50 ms cut. Keep the untrimmed G graph if that exceeds 60 ms.
+        wider = onnx.load_from_string(small)
+        second = next(i for i, n in enumerate(wider.graph.node) if n.name == "/dec/Add_4")
+        wider.graph.node[second].output[0] = "before_wide"
+        wider.graph.initializer.append(numpy_helper.from_array(np.ones((1, 1, 3), np.float32), "wide"))
+        wider.graph.node.insert(second + 1, node("Conv", ["before_wide", "wide"], ["x2"],
+                                                kernel_shape=[3], dilations=[240], pads=[240, 240]))
+        wider = wider.SerializeToString()
+        self.assertEqual(waveform_tail(wider, 40, **kwargs), waveform_tail(wider, 40, fast=True))
+        next(n for n in short.graph.node if n.name == "/dec/Add_10").name = "unknown"
+        unknown = short.SerializeToString()
+        self.assertEqual(waveform_tail(unknown, 40, **kwargs), waveform_tail(unknown, 40, fast=True))
+
         for frames in (44, 60, 80):
             cropped = run(waveform_tail(full, frames, crop_stages=True))
             self.assertEqual(len(cropped), frames * 480)

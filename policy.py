@@ -11,7 +11,7 @@ else:
     import ov_gpu, rocm
 
 # The client sends cuda-all (no suffix) for Ultra Quality A.
-RTX_PROFILES = frozenset(("cuda-all", "cuda-all-e", "cuda-all-d", "cuda-all-f"))
+RTX_PROFILES = frozenset(("cuda-all", "cuda-all-e", "cuda-all-d", "cuda-all-f", "cuda-all-g"))
 
 
 def rtx_cache_value(name, minimum, maximum, default):
@@ -74,6 +74,22 @@ def parse_mix(profile):
     transforms = {k: t[-1] for k, t in tokens.items() if t.startswith("g") and t[-1] != "a"}
     ordinals = {k: int(t[1:-1]) for k, t in tokens.items() if t.startswith("g")}
     return devices, transforms, ordinals
+
+
+def rtx_preset(profile):
+    """Canonical preset for a standard route on one card, including secondary GPUs."""
+    if profile in RTX_PROFILES:
+        return profile
+    mix = parse_mix(profile)
+    if not mix or mix[0] != ROUTES["cuda-all"] or len(set(mix[2].values())) != 1:
+        return None
+    tier = quality_tier(profile)
+    if not tier and mix[2]["rvc"] == 0:
+        return None  # Preserve an explicit custom primary-card route.
+    for name in RTX_PROFILES:
+        if mix[1] == PRECISION.get(name, {}) and tier in (None, "a" if name == "cuda-all" else name[-1]):
+            return name
+    return None
 
 
 def uses_precision(profile):

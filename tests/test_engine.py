@@ -42,11 +42,156 @@ class Sessions:
         pass
 
 
+class PitchDetail(unittest.TestCase):
+    def test_low_speech_at_plus_sixteen_bypasses_high_note_processing(self):
+        from hybrid.stream import focus_harmonics, refine_high_pitch
+        win = Window(160 * 48)
+        state = Timeline(win, 0, win.waveform, responsive_rms=True)
+        self.assertTrue(state.local_mix)
+        # An ordinary low voice stays below the harmonic filter's onset
+        # after a large shift. The pitch history must stay in the input key.
+        raw = np.resize(np.repeat([90., 110., 118., 0.], 12), win.pitch_window + 1).astype(np.float32)
+        wave = np.sin(np.cumsum(np.repeat(raw[:-1], 160)) * (2 * np.pi / 16000))
+        wet = np.sin(np.arange(win.waveform * HOP) * (2 * np.pi * 275 / 48000)).astype(np.float32)
+        for shift in (16, 0, 16):
+            state.push(np.full(win.block, 1024, np.int16))
+            refined = refine_high_pitch(raw, wave)
+            np.testing.assert_array_equal(refined, raw)
+            hz = state.update_pitch(refined, shift)
+            np.testing.assert_array_equal(state.pitch[-len(raw):], raw)
+            self.assertAlmostEqual(float(hz.max()), 118 * 2 ** (shift / 12), places=3)
+            self.assertIs(focus_harmonics(wet, hz), wet)
+
+    def test_refine_tone_without_voicing_gaps_or_attacks(self):
+        from hybrid.stream import refine_high_pitch
+        f0 = np.full(64, 452., dtype=np.float32)
+        f0[10:13] = 0
+        f0[24] = 220
+        wave = np.sin(np.arange(63 * 160) * (2 * np.pi * 440 / 16000)).astype(np.float32)
+        result = refine_high_pitch(f0[None], wave)
+        self.assertEqual(result.shape, (1, 64))
+        self.assertEqual(result.dtype, f0.dtype)
+        self.assertLess(np.max(abs(result[0, 30:50] - 440)), 5)
+        untouched = [0, 1, 2, 9, 10, 11, 12, 13, 23, 24, 25, 62, 63]
+        np.testing.assert_array_equal(result[0, untouched], f0[untouched])
+        np.testing.assert_array_equal(refine_high_pitch(f0, wave * 0), f0)
+        with self.assertRaises(ValueError):
+            refine_high_pitch(f0, wave[:-160])
+
+    def test_transposed_vowel_keeps_phase_and_rejects_half_frequency(self):
+        from hybrid.stream import focus_harmonics
+        t = np.arange(30 * HOP) * (2 * np.pi * 500 / 48000)
+        wet = (.1 * np.sin(t) + .15 * np.sin(2 * t)).astype(np.float32)
+        untouched = wet.copy()
+        f0 = np.full(30, 1000., dtype=np.float32)
+        f0[:5] = 0.
+        f0[-5:] = 0.
+        out = focus_harmonics(wet, f0)
+        np.testing.assert_array_equal(wet, untouched)
+        np.testing.assert_array_equal(out[:5*HOP], wet[:5*HOP])
+        np.testing.assert_array_equal(out[-5*HOP:], wet[-5*HOP:])
+        mid = slice(10*HOP, 20*HOP)
+        self.assertLess(abs(np.dot(out[mid], np.sin(t[mid]))), 1.)
+        self.assertGreater(np.dot(out[mid], np.sin(2*t[mid])), 300.)
+        self.assertLess(abs(np.dot(out[mid], np.cos(2*t[mid]))), 1.)
+        for hz in (None, f0 * 0, f0 * .5, np.tile([800., 1200.], 15)):
+            self.assertIs(focus_harmonics(wet, hz), wet)
+
+    def test_peak_limiter_preserves_quiet_samples_and_is_symmetric(self):
+        from hybrid.stream import limit_peaks
+        samples = np.array([-2., -1., -.93, -.01, 0., .01, .93, 1., 2.], np.float32)
+        original = samples.copy()
+        limit_peaks(samples)
+        np.testing.assert_array_equal(samples[2:-2], original[2:-2])
+        np.testing.assert_array_equal(samples, -samples[::-1])
+        self.assertLess(abs(samples).max(), 1.)
+        self.assertTrue(np.all(np.diff(samples) > 0))
+
+    def test_lighter_tiers_reuse_the_ten_ms_grid(self):
+        win = Window(9600)
+        lane = Timeline(win, 1, focused_rms=True)
+        self.assertFalse(lane.local_mix)
+        self.assertTrue(lane.responsive_rms)
+        self.assertEqual(lane.level_step, HOP)
+        self.assertEqual(len(lane.prepare_level(win.waveform)), win.waveform)
+        short = Timeline(Window(40 * 48), 1, focused_rms=True)
+        self.assertFalse(short.responsive_rms)
+        self.assertFalse(Timeline(win, 1).responsive_rms)
+
+
 class SingleStream(unittest.TestCase):
     def setUp(self):
         self.sessions = Sessions()
         self.engine = Engine(None, None, runtime=self.sessions)
         self.addCleanup(self.engine.close)
+
+    def test_responsive_envelope_matches_precomputed_front(self):
+        win = Window(9600)
+        rng = np.random.default_rng(11)
+        wet = rng.normal(0, .07, win.waveform * HOP).astype(np.float32)
+        state = Timeline(win, 0, win.waveform, responsive_rms=True)
+        state.push(rng.integers(-4096, 4096, win.block, dtype=np.int16))
+        dry = state.reference(wet.size)
+        src = state.prepare_level(win.waveform)
+        self.assertEqual(src.size, win.waveform * 4)
+        actual = match_level(wet, dry, .5, responsive=True)
+        self.assertFalse(np.array_equal(actual, match_level(wet, dry, .5)))
+        np.testing.assert_array_equal(match_level(wet, dry, .5, source=src, responsive=True), actual)
+        np.testing.assert_array_equal(match_level(wet, dry, 1., responsive=True), wet)
+        np.testing.assert_array_equal(match_level(wet * 0, dry, .5, responsive=True), 0)
+        np.testing.assert_array_equal(match_level(wet, dry * 0, .5, responsive=True), 0)
+        self.sessions.responsive_rms = True
+        self.engine.process(np.zeros(win.block, np.int16))
+        self.assertTrue(self.engine.timeline.responsive_rms)
+
+    def test_local_mix_keeps_the_reference_clock_and_short_overlap_history(self):
+        from hybrid.stream import ENVELOPE_LAG, SEARCH
+        rng = np.random.default_rng(13)
+        for ms in (40, 80, 120, 160, 200):
+            for responsive in (False, True):
+                win = Window(ms * 48)
+                lane = Timeline(win, 0, win.waveform, responsive_rms=responsive)
+                lane.push(rng.integers(-2048, 2048, win.block, dtype=np.int16))
+                n = win.waveform * HOP
+                ref = lane.reference(n)
+                lag = DELAY + ENVELOPE_LAG
+                np.testing.assert_array_equal(ref, lane.raw[-lag-n:-lag])
+                fine = responsive and win.block >= win.overlap + SEARCH
+                self.assertEqual(lane.local_mix, fine)
+                self.assertEqual(lane.prepare_level(win.waveform).size, win.waveform * (4 if fine else 1))
+                wet = rng.normal(0, .04, n).astype(np.float32)
+                twin = Timeline(win, 0, win.waveform, responsive_rms=responsive)
+                twin.raw = lane.raw.copy()
+                for _ in range(3):
+                    actual = lane.join(wet, .5, source=lane.prepare_level(win.waveform), adaptive=fine)
+                    np.testing.assert_array_equal(actual, twin.join(wet, .5, adaptive=fine))
+                    self.assertEqual(actual.size, win.block)
+                    self.assertEqual(lane.tail.size, win.overlap)
+
+    def test_local_mix_uses_period_fade_only_on_stable_output(self):
+        self.sessions.responsive_rms = True
+        self.engine.adaptive_fade = None
+        run = self.sessions.run
+
+        def synth(stage, feed):
+            if stage != "rvc":
+                return run(stage, feed)
+            return (.2 * np.sin(np.arange(self.sessions.window.decoded * HOP)
+                                * (2 * np.pi / 240))).astype(np.float32)
+
+        self.sessions.run = synth
+        options = Options(volume_mode="off")
+        chunk = np.ones(9600, np.int16)
+        for _ in range(5):
+            self.engine.process(chunk, options)
+        self.assertLess(self.engine.last["fadeSamples"], OVERLAP)
+        self.assertEqual(self.engine.last["endSample"], 5 * chunk.size)
+        self.engine.timeline.tail[:HOP] = 0
+        self.engine.process(chunk, options)
+        self.assertEqual(self.engine.last["fadeSamples"], OVERLAP)
+        self.engine.adaptive_fade = False
+        self.engine.process(chunk, options)
+        self.assertEqual(self.engine.last["fadeSamples"], OVERLAP)
 
     def test_fixed_history_sources_and_reset(self):
         for size in BLOCKS:
