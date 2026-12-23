@@ -1,4 +1,4 @@
-# Hybrid 1.19.0-rc.2
+# Hybrid 1.19.0
 
 [日本語](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md)
 
@@ -16,7 +16,7 @@ Check out this repository as `hybrid` under a matching Windows x64 Voice Changer
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m unittest discover -s hybrid/tests
-.\.venv\Scripts\python.exe -B hybrid/build.py dist/hybrid-1.19.0-rc.2
+.\.venv\Scripts\python.exe -B hybrid/build.py dist/hybrid-1.19.0
 ```
 
 ### TensorRT-RTX · Windows x64
@@ -262,6 +262,10 @@ python -m hybrid.tests.benchmark_wake voice.hybrid.onnx pretrain speech.wav --bl
 | `VC_HYBRID_RTX_RESIDENT=0` | TensorRT-RTX の HuBERT 重み共有を無効にします。通常は FP16 で正確に保持できる場合だけ GPU に常駐させ、演算前に FP32 に戻します | 禁用 TensorRT-RTX 的 HuBERT 权重共享。默认仅在权重可精确表示时以 FP16 常驻显存，计算前恢复 FP32 | Disable shared TensorRT-RTX HuBERT weights. By default, exactly representable weights stay on the GPU as FP16 and are cast back to FP32 before use |
 | `VC_HYBRID_TRIM_RESIDUALS=1` | 対応する TensorRT-RTX の 48 kHz・200 ms では、全 5 段階で畳み込みの境界に合わせて波形を短縮します。1 で従来の方式に戻せます | TensorRT-RTX 支持的 48 kHz、200 ms 视图默认在五档融合卷积裁剪。设为 1 恢复常规路径 | Supported 48 kHz, 200 ms TensorRT-RTX decoders fuse the crop into the convolutions across all five tiers. Use 1 for the previous standard path |
 | `VC_HYBRID_TRIM_RESIDUALS=precise` | フレーム単位の短縮に戻す | 回到按整帧裁剪 | Use the older whole-frame cuts |
+| `VC_HYBRID_SHORT_PITCH=0` | 200 ms の D・F・G と TensorRT-RTX の E（履歴 3 秒）で RMVPE の窓の短縮を無効化 | 关闭 200 ms 分块下 D、F、G 和 TensorRT-RTX E（3 秒历史）的短音高窗口 | Disable short RMVPE windows at 200 ms for D, F, G and TensorRT-RTX E (3 s history) |
+| `VC_HYBRID_E_QUERIES=0` | E の全位置を計算。標準常駐 ContentVec・TensorRT-RTX・200 ms・履歴 10 秒では通常、第 10・11・12 層で末尾 320・240・159 位置を保持 | E 恢复完整编码。标准常驻 ContentVec、TensorRT-RTX、200 ms 分块、10 秒历史时，第 10、11、12 层默认保留末尾 320、240、159 个位置 | Restore full encoding on E. With resident standard ContentVec on TensorRT-RTX at 200 ms and 10 s history, layers 10, 11 and 12 normally keep the last 320, 240 and 159 positions |
+| `VC_HYBRID_D_QUERIES=0` | D の全位置を計算。同じ構成で履歴 3 秒のとき、第 12 層は通常 91 位置 | D 恢复完整编码。同样配置下，3 秒历史时第 12 层默认保留 91 个位置 | Restore full encoding on D. With the same setup and 3 s history, layer 12 normally keeps 91 positions |
+| `VC_HYBRID_F_QUERIES=0` | F の全位置を計算。履歴 3 秒では第 7・10・12 層で通常 128・88・51 位置を保持 | F 恢复完整编码。3 秒历史时第 7、10、12 层默认保留 128、88、51 个位置 | Restore full encoding on F. At 3 s history, layers 7, 10 and 12 normally keep 128, 88 and 51 positions |
 | `VC_HYBRID_G_QUERIES=0` | 最速 G で HuBERT の全区間を計算します。標準の常駐モデル・200 ms・追加 3 秒では通常、第 7・10・12 層の出力位置を 96・56・31 に絞ります。声の立ち上がりが変わることがあります | 让 G 恢复完整内容计算。默认常驻嵌入器、200 ms 分块、3 秒历史下，第 7、10、12 层分别保留 96、56、31 个位置，可能改变起音 | Restore full HuBERT context in G. With the standard resident encoder, 200 ms blocks and 3 s history, layers 7, 10 and 12 keep 96, 56 and 31 query positions. Speech onsets may change |
 | `VC_HYBRID_OCTAVE_GUARD=1` | 原音の周期で孤立したオクターブ差を検査 | 用原声周期检查孤立八度跳变 | Check isolated octave jumps against input periodicity |
 | `VC_HYBRID_ADAPTIVE_INDEX=1` | L2 検索の混合率を距離で調整 | 按 L2 距离降低索引混合率 | Attenuate the L2 index mix on weak matches |
@@ -282,7 +286,7 @@ python -m hybrid.ov_gpu --clear-cache
 ### 別の場所から · 独立检出 · Separate checkout
 
 ```powershell
-python build.py dist/hybrid-1.19.0-rc.2 --host E:\src\voice-changer
+python build.py dist/hybrid-1.19.0 --host E:\src\voice-changer
 ```
 
-`VERSION` → `rvc-hybrid-engine-1.19.0-rc.2-windows-x64-cpu.zip` + `SHA256SUMS`
+`VERSION` → `rvc-hybrid-engine-1.19.0-windows-x64-cpu.zip` + `SHA256SUMS`

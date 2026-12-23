@@ -142,6 +142,8 @@ class Window:
         # At 200 ms, 32 RMVPE frames still leave 110 ms of history.
         # Shorter blocks showed contour regressions at the same window.
         # Keep user-selected short contexts unchanged as well.
+        if self.short_pitch_tier == "E":
+            return self.hop == 20 and self.extra == CONTEXT
         return (self.short_pitch_tier in ("D", "F", "G") and self.hop == 20
                 and self.graph_frames > 24 * HOP)
 
@@ -507,7 +509,7 @@ class Timeline:
         if self.window.short_pitch and self.position > self.window.block:
             # All corrections are on previously analyzed, untransposed
             # history. Never smooth the new packet or the look-ahead.
-            if self.window.short_pitch_tier == "D":
+            if self.window.short_pitch_tier in ("D", "E"):
                 # Keep the previous estimate at the left boundary, where
                 # the new analysis has less than 30 ms of left context.
                 current[PITCH_LAG:] = raw[PITCH_LAG:]

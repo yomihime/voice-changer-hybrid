@@ -327,14 +327,23 @@ class TensorRtx(unittest.TestCase):
             os.environ["VC_HYBRID_TRIM_RESIDUALS"] = "0"
             self.assertEqual(key(40, "g"), old[40, "g"])
 
-    def test_g_query_graph_preserves_keys_values_and_public_tail(self):
+    def test_query_graph_preserves_keys_values_and_public_tail(self):
+        for level, positions, layers, lengths in (
+                ("d-query", 165, (11,), (91,)),
+                ("f-query", 165, (6, 9, 11), (128, 88, 51)),
+                ("g-query", 165, (6, 9, 11), (96, 56, 31)),
+                ("e-query", 515, (9, 10, 11), (320, 240, 159))):
+            with self.subTest(level=level):
+                self._check_query_graph(level, positions, layers, lengths)
+
+    def _check_query_graph(self, level, positions, layers, lengths):
         import numpy as np
         import onnx
         from onnx import helper as h, numpy_helper
 
         nodes = []
         x = "input"
-        for i in (6, 9, 11):
+        for i in layers:
             prefix = f"/hubert/encoder/layers.{i}/"
             attention = prefix + "attention/"
             nodes.append(h.make_node("Shape", [x], [prefix+"shape"], name=attention+"Shape"))
@@ -348,25 +357,117 @@ class TensorRtx(unittest.TestCase):
             x = prefix+"sum"
         nodes.append(h.make_node("Add", [x, "weight"], ["unit12"], name=prefix+"final_layer_norm/Add_1"))
         def port(name):
-            return h.make_tensor_value_info(name, onnx.TensorProto.FLOAT, [1, 165, 1])
+            return h.make_tensor_value_info(name, onnx.TensorProto.FLOAT, [1, positions, 1])
         graph = h.make_graph(nodes, "content", [port("input")], [port("unit12")],
                              [numpy_helper.from_array(np.ones((1, 1), np.float32), "weight")])
         m = h.make_model(graph, opset_imports=[h.make_opsetid("", 17)], ir_version=9)
-        graph = onnx.load_from_string(rtx._g_queries(m.SerializeToString())).graph
+        graph = onnx.load_from_string(rtx._content_queries(m.SerializeToString(), level)).graph
         by_name = {node.name: node for node in graph.node}
-        for i in (6, 9, 11):
+        for i in layers:
             prefix = f"/hubert/encoder/layers.{i}/"
             q, k, v = [by_name[prefix + f"attention/{p}_proj/MatMul"].input[0] for p in "qkv"]
             self.assertEqual(k, v)
             self.assertNotEqual(q, k)
             self.assertEqual(q, by_name[prefix + "Add"].input[0])
         constants = {v.name: numpy_helper.to_array(v) for v in graph.initializer}
-        self.assertEqual([constants[f"vc_g_query_{i}_start"].item() for i in (6, 9, 11)], [-96, -56, -31])
-        self.assertEqual(constants["vc_g_pad"].tolist(), [0, 134, 0, 0, 0, 0])
+        tag = "vc_" + level[0]
+        self.assertEqual([constants[f"{tag}_query_{i}_start"].item() for i in layers], [-n for n in lengths])
+        self.assertEqual(constants[tag + "_pad"].tolist(), [0, positions - lengths[-1], 0, 0, 0, 0])
         self.assertEqual(list(graph.node[-1].output), ["unit12"])
         m.graph.node[1].op_type = "Add"
         with self.assertRaisesRegex(ValueError, "attention"):
-            rtx._g_queries(m.SerializeToString())
+            rtx._content_queries(m.SerializeToString(), level)
+
+    def test_e_short_pitch_only_for_default_rtx_window(self):
+        from hybrid.runtime import Runtime
+        from hybrid.stream import BLOCKS, CONTEXTS, Window
+
+        with patch.dict(os.environ, VC_HYBRID_ACCEL="graph", VC_HYBRID_VARIANT="torch-rtx-all", clear=True):
+            rt = Runtime("voice.pth", ".", "cuda-all-e")
+            self.assertIsNone(rt.short_pitch_tier)
+            rt.rtx_model = Path("voice.onnx")
+            self.assertEqual(rt.short_pitch_tier, "E")
+            for block in BLOCKS:
+                for extra in CONTEXTS:
+                    ref = Window(block, extra, history=rt.history)
+                    win = Window(block, extra, history=rt.history, short_pitch_tier=rt.short_pitch_tier)
+                    expected = 31 if (block, extra) == (9600, 144000) else ref.pitch_window
+                    self.assertEqual(win.pitch_window, expected)
+                    self.assertEqual((win.full, win.decoded, win.phase_anchor),
+                                     (ref.full, ref.decoded, ref.phase_anchor))
+            rt.rtx_model = None
+            self.assertIsNone(rt.short_pitch_tier)
+            rt.rtx_model = Path("voice.onnx")
+            rt.paths["vec"] = Path("custom.onnx")
+            self.assertIsNone(rt.short_pitch_tier)
+            with patch.dict(os.environ, VC_HYBRID_SHORT_PITCH="0"):
+                rt = Runtime("voice.pth", ".", "cuda-all-e")
+                rt.rtx_model = Path("voice.onnx")
+                self.assertIsNone(rt.short_pitch_tier)
+
+    def test_e_query_only_for_validated_long_context(self):
+        from hybrid.runtime import Runtime
+        from hybrid.stream import Window, TIER_HISTORY_MS
+
+        with patch.dict(os.environ, VC_HYBRID_ACCEL="graph", VC_HYBRID_VARIANT="torch-rtx-all", clear=True):
+            rt = Runtime("voice.pth", ".", "cuda-all-e")
+            for ms, sec in ((160, 10), (240, 10), (200, 3), (200, 10)):
+                win = Window(ms * 48, sec * 48000, 4080, TIER_HISTORY_MS["E"] * 48)
+                rt._waveform, rt.decoder_frames = win.waveform, win.decoder_graph_frames
+                expected = "e-query" if (ms, sec) == (200, 10) else None
+                self.assertEqual(rt._rtx_level("vec", win.graph_frames), expected)
+            self.assertEqual(win.decoded // 2 + 1, 159)
+            self.assertIsNone(rt._rtx_level("rvc", rt.decoder_frames))
+            vec = rt.paths["vec"]
+            frames = win.graph_frames
+            self.assertIsNone(rtx.query_level(rt.profile, Path("other.onnx"), frames, rt.decoder_frames, 60))
+            self.assertIsNone(rtx.query_level(rt.profile, vec, frames, rt.decoder_frames + 960, 60))
+            self.assertIsNone(rtx.query_level(rt.profile, vec, frames, rt.decoder_frames, 40))
+            for flag in ("VC_HYBRID_E_QUERIES", "VC_HYBRID_RTX_RESIDENT"):
+                with patch.dict(os.environ, {flag: "0"}):
+                    self.assertIsNone(rt._rtx_level("vec", frames))
+            for profile in ("cuda-all", "cuda-all-d", "cuda-all-f", "cuda-all-g"):
+                other = Runtime("voice.pth", ".", profile)
+                other._waveform, other.decoder_frames = rt._waveform, rt.decoder_frames
+                self.assertNotEqual(other._rtx_level("vec", frames), "e-query")
+            args = "1", "gpu", "vec", frames, None, False
+            self.assertNotEqual(rtx._plan_key(*args, "e-query"), rtx._plan_key(*args))
+            with patch.object(rtx, "_load_stage", side_effect=[ValueError(), ("full", {})]) as load:
+                result, info = rtx.load_stage(None, "vec", vec, frames, 0, None, "e-query")
+                self.assertEqual((result, info["residentFallback"]), ("full", "ValueError"))
+                self.assertIsNone(load.call_args.args[6])
+
+    def test_default_d_f_queries_preserve_decoder_inputs_and_cache_isolation(self):
+        from hybrid.runtime import Runtime
+        from hybrid.stream import BLOCKS, CONTEXTS, TIER_HISTORY_MS, Window
+
+        with patch.dict(os.environ, VC_HYBRID_ACCEL="graph", VC_HYBRID_VARIANT="torch-rtx-all", clear=True):
+            keys = set()
+            args = "1", "gpu", "vec", 147840, None, False
+            for level in (None, "g-query", "d-query", "f-query"):
+                keys.add(rtx._plan_key(*args, level))
+            self.assertEqual(len(keys), 4)
+            for tier in ("d", "f"):
+                rt = Runtime("voice.pth", ".", "cuda-all-" + tier)
+                for block in BLOCKS:
+                    for extra in CONTEXTS:
+                        win = Window(block, extra, history=TIER_HISTORY_MS[tier.upper()] * 48)
+                        rt._waveform, rt.decoder_frames = win.waveform, win.decoder_graph_frames
+                        level = rt._rtx_level("vec", win.graph_frames)
+                        if (block, extra) == (9600, 144000):
+                            self.assertEqual(level, tier + "-query")
+                            self.assertGreaterEqual(rtx._QUERY_LAYOUTS[level][1][-1][1], win.decoded // 2 + 1)
+                        else:
+                            self.assertIsNone(level)
+                win = Window(9600, history=rt.history)
+                rt._waveform, rt.decoder_frames = win.waveform, win.decoder_graph_frames
+                for flag in (f"VC_HYBRID_{tier.upper()}_QUERIES", "VC_HYBRID_RTX_RESIDENT"):
+                    with patch.dict(os.environ, {flag: "0"}):
+                        self.assertIsNone(rt._rtx_level("vec", win.graph_frames))
+                self.assertEqual(rt._rtx_level("rvc", rt.decoder_frames), "d")
+                self.assertEqual(rt._rtx_level("f0", 11520), "f" if tier == "f" else None)
+                rt.paths["vec"] = Path("custom.onnx")
+                self.assertIsNone(rt._rtx_level("vec", win.graph_frames))
 
     def test_g_query_cache_is_scoped_to_exact_content_and_decoder_shapes(self):
         from hybrid.runtime import Runtime
@@ -380,7 +481,7 @@ class TensorRtx(unittest.TestCase):
                                 rtx._plan_key("1", "gpu", "vec", 147840, None, False))
             for path, length, decoder, tail in ((vec, 483840, 24960, 40), (vec, 147840, 26880, 40),
                                                 (vec, 147840, 24960, None), (Path("custom"), 147840, 24960, 40)):
-                self.assertFalse(rtx.g_queries_enabled(path, length, decoder, tail))
+                self.assertIsNone(rtx.query_level("cuda-all-g", path, length, decoder, tail))
             for flag in ("VC_HYBRID_G_QUERIES", "VC_HYBRID_RTX_RESIDENT"):
                 with patch.dict(os.environ, {flag: "0"}):
                     self.assertIsNone(runtime._rtx_level("vec", 147840))

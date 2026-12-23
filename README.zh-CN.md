@@ -2,7 +2,7 @@
 
 [日本語](README.md) · 简体中文 · [English](README.en.md)
 
-Hybrid 是 [Voice Changer](https://github.com/yomihime/voice-changer) 的实时变声引擎。手里有喜欢的音色了？看一眼文件名末尾的 PTH、ONNX 或 ZIP，就知道从哪里开始啦。
+**Hybrid 是 [Voice Changer](https://github.com/yomihime/voice-changer) 的默认推理引擎。** 由 [如月怜 (yomihime)](https://github.com/yomihime) 开发和维护。使用 RVC v2 时，可以在五档预设里选择适合自己的音质和负载。Beatrice V2 rc.0 通过 ONNX 推理。
 
 **Hybrid 1.19.0-rc.2** 要求 Client 1.0.0-rc.2 或更高版本。要使用新功能，先更新到 [Desktop RC 4](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0-rc.4)，再到 Server「组件」选择 Hybrid、**TensorRT-RTX** 和 **PyTorch CUDA**。RTX 加速适用于兼容的 Ampere 及更新架构。RTX 20 系等显卡请选兼容的 PyTorch CUDA。
 
@@ -13,6 +13,24 @@ Hybrid 是 [Voice Changer](https://github.com/yomihime/voice-changer) 的实时�
 Hybrid 的 RVC 优化了显存使用，也减轻了 CPU 和 Intel 核显的计算负担。长时间静音时会暂停部分计算，保留重新开口需要的声音历史。
 
 想开着游戏试试新音色？分块先选 200 ms，声音连贯再试试 160 ms 和 120 ms。
+
+<a id="presets"></a>
+
+## 五档预设怎么选
+
+先用 E 说一句熟悉的话。切档后听听第一个辅音、拖长的高音和句尾的气声。除了精度，各档还会决定回看多久、哪些部分值得重新计算。 下表对应准备发布的 1.19.0，与下载页的 RC4 有差异。
+
+| 档位 | 适合 | 解码历史上限 | 处理方式 |
+| --- | --- | ---: | --- |
+| **A** 超级质量 | 高音、升调与表情细节 | 9.96 s | 细化稳定高音，跟随短时音量变化，尝试按周期拼接 |
+| **E** 质量（默认） | 聊天、直播的起点 | 2.96 s | 完整提取内容特征，缩短音高分析窗口 |
+| **D** 均衡 | 边玩游戏边说话 | 1.6 s | 只在内容编码最后一层保留末尾 91 个查询位置 |
+| **F** 性能 | 给其他程序留出更多余量 | 0.8 s | 分三次缩短内容计算范围，保留 128 → 88 → 51 个位置。轻声可能变弱 |
+| **G** 超级性能 | 设备吃紧或多人共用 | 0.4 s | 同样三层保留 96 → 56 → 31 个位置，缩短波形生成范围。留意辅音起音 |
+
+表中处理方式以标准 ContentVec、TensorRT-RTX、200 ms 分块和 3 秒额外推理为例。历史上限指能回看的过去，不会让你多等这么久。额外推理 3 秒时，A 和 E 最多都回看 2.96 秒。E 设为 10 秒时，会逐步缩短内容编码末三层的计算范围。不同设备和配置采用的路径可能不同。
+
+[算量与音质对比](https://github.com/yomihime/voice-changer/blob/master/docs/development/hybrid-optimizations.zh-CN.md) · [RVC Sound Lab](https://yomihime.github.io/rvc-sound-lab/zh-CN.html#presets)
 
 ## 先选需要的那一项
 

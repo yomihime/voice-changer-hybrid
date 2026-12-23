@@ -2,7 +2,7 @@
 
 日本語 · [简体中文](README.zh-CN.md) · [English](README.en.md)
 
-[Voice Changer](https://github.com/yomihime/voice-changer) で、あなたの声を好きな音色に変えるエンジンです。お手元のモデルは PTH、ONNX、それとも ZIP？ ファイルの名前の最後を、ちょこっと見てみてね。
+**Hybrid は [Voice Changer](https://github.com/yomihime/voice-changer) の標準推論エンジンです。** [如月怜 (yomihime)](https://github.com/yomihime) が開発・保守しています。RVC v2 は声の細かさと PC の負荷に合わせて 5 段階から選べます。Beatrice V2 rc.0 は ONNX で動きます。
 
 **Hybrid 1.19.0-rc.2** は Client 1.0.0-rc.2 以降に対応します。新機能を使うには [Desktop RC 4](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0-rc.4) に更新し、Server の「構成」で Hybrid、**TensorRT-RTX**、**PyTorch CUDA** を選びます。対応する RTX は Ampere 以降です。RTX 20 シリーズなどでは対応する PyTorch CUDA を選んでください。
 
@@ -13,6 +13,24 @@ Client で「自動」と最高品質 A・高品質 E・バランス D・高速 
 Hybrid の RVC で、GPU メモリの使い方を見直し、CPU や Intel 内蔵 GPU での処理も軽くしました。 無音が続くと計算の一部を休ませ、話し始めに必要な音の履歴は残します。
 
 ゲームや配信と一緒なら 200 ms から始めてみてください。音が滑らかなら、160 ms、120 ms と少しずつ短くできます。
+
+<a id="presets"></a>
+
+## 声に合わせて選ぶ 5 段階
+
+まずは E で、いつものひと言を。次に同じ声で、最初の子音と語尾の息を聴き比べてみてください。演算精度のほかに、過去の声をどこまで使い、何を計算し直すかが変わります。 配布中の RC 4 と以下の 1.19.0 向けの設定には違いがあります。
+
+| 設定 | こんなとき | 復号履歴の上限 | 主な処理 |
+| --- | --- | ---: | --- |
+| **A** 最高品質 | 高い声や抑揚を大切にしたい | 9.96 s | 安定した高音を再確認し、細かい音量変化や周期に合わせてつなぐ |
+| **E** 高品質（標準） | ふだんの通話や配信 | 2.96 s | 内容を全区間で読み、音高だけを短い窓で推定 |
+| **D** バランス | ゲーム中の負荷を抑えたい | 1.6 s | 内容特徴の最終層だけを末尾 91 位置に絞る |
+| **F** 高速 | ほかの処理にも余裕を残したい | 0.8 s | 後半の 3 層を 128 → 88 → 51 位置に短縮。小さな息が弱まることも |
+| **G** 最速 | 軽さを最優先にしたい | 0.4 s | 同じ層で 96 → 56 → 31 位置を残し、波形合成も短縮。子音の出だしに注意 |
+
+表は標準の ContentVec を使う TensorRT-RTX、200 ms、追加 3 秒の例です。履歴の上限は待ち時間ではありません。追加 3 秒なら A も E も復号に使える過去は最大 2.96 秒です。追加 10 秒の E は内容抽出の最後の 3 層を段階的に短縮します。他の機器や設定では処理が変わります。
+
+[計算と音の比較](https://github.com/yomihime/voice-changer/blob/master/docs/development/hybrid-optimizations.md) · [RVC Sound Lab](https://yomihime.github.io/rvc-sound-lab/#presets)
 
 ## 最初に選ぶもの
 
