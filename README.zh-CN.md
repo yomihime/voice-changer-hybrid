@@ -4,7 +4,7 @@
 
 **Hybrid 是 [Voice Changer](https://github.com/yomihime/voice-changer) 的默认推理引擎。** 由 [如月怜 (yomihime)](https://github.com/yomihime) 开发和维护。使用 RVC v2 时，可以在五档预设里选择适合自己的音质和负载。Beatrice V2 rc.0 通过 ONNX 推理。
 
-**Hybrid 1.19.0-rc.2** 要求 Client 1.0.0-rc.2 或更高版本。要使用新功能，先更新到 [Desktop RC 4](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0-rc.4)，再到 Server「组件」选择 Hybrid、**TensorRT-RTX** 和 **PyTorch CUDA**。RTX 加速适用于兼容的 Ampere 及更新架构。RTX 20 系等显卡请选兼容的 PyTorch CUDA。
+**Hybrid 1.19.0** 推荐搭配 [Desktop 1.0.0](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0) 使用。请到 Server「组件」选择 Hybrid、**TensorRT-RTX** 和 **PyTorch CUDA**。RTX 加速适用于兼容的 Ampere 及更新架构。RTX 20 系等显卡请选兼容的 PyTorch CUDA。
 
 在 Client 选「自动」搭配超级质量 A、质量 E、均衡 D、性能 F 或超级性能 G，优先使用 TensorRT-RTX。适用于 48 kHz、带 F0 的标准 RVC v2 PTH。请使用默认嵌入器，开启 CUDA Graph，关闭音高微批。A 档的额外推理时间最长可设为 10 秒。
 
@@ -18,7 +18,7 @@ Hybrid 的 RVC 优化了显存使用，也减轻了 CPU 和 Intel 核显的计�
 
 ## 五档预设怎么选
 
-先用 E 说一句熟悉的话。切档后听听第一个辅音、拖长的高音和句尾的气声。除了精度，各档还会决定回看多久、哪些部分值得重新计算。 下表对应准备发布的 1.19.0，与下载页的 RC4 有差异。
+先用 E 说一句熟悉的话。切档后听听第一个辅音、拖长的高音和句尾的气声。除了精度，各档还会决定回看多久、哪些部分值得重新计算。
 
 | 档位 | 适合 | 解码历史上限 | 处理方式 |
 | --- | --- | ---: | --- |

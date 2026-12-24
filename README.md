@@ -4,7 +4,7 @@
 
 **Hybrid は [Voice Changer](https://github.com/yomihime/voice-changer) の標準推論エンジンです。** [如月怜 (yomihime)](https://github.com/yomihime) が開発・保守しています。RVC v2 は声の細かさと PC の負荷に合わせて 5 段階から選べます。Beatrice V2 rc.0 は ONNX で動きます。
 
-**Hybrid 1.19.0-rc.2** は Client 1.0.0-rc.2 以降に対応します。新機能を使うには [Desktop RC 4](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0-rc.4) に更新し、Server の「構成」で Hybrid、**TensorRT-RTX**、**PyTorch CUDA** を選びます。対応する RTX は Ampere 以降です。RTX 20 シリーズなどでは対応する PyTorch CUDA を選んでください。
+**Hybrid 1.19.0** は [Desktop 1.0.0](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0) と一緒にお使いください。Server の「構成」で Hybrid、**TensorRT-RTX**、**PyTorch CUDA** を選びます。対応する RTX は Ampere 以降です。RTX 20 シリーズなどでは対応する PyTorch CUDA を選んでください。
 
 Client で「自動」と最高品質 A・高品質 E・バランス D・高速 F・最速 G のいずれかを選ぶと、TensorRT-RTX を優先します。対象は標準の埋め込みモデルを使う 48 kHz・F0 ありの RVC v2 PTH です。CUDA Graph を有効にし、音高の一括処理はオフにしてください。A では追加推論時間を最大 10 秒に設定できます。
 
@@ -18,7 +18,7 @@ Hybrid の RVC で、GPU メモリの使い方を見直し、CPU や Intel 内�
 
 ## 声に合わせて選ぶ 5 段階
 
-まずは E で、いつものひと言を。次に同じ声で、最初の子音と語尾の息を聴き比べてみてください。演算精度のほかに、過去の声をどこまで使い、何を計算し直すかが変わります。 配布中の RC 4 と以下の 1.19.0 向けの設定には違いがあります。
+まずは E で、いつものひと言を。次に同じ声で、最初の子音と語尾の息を聴き比べてみてください。演算精度のほかに、過去の声をどこまで使い、何を計算し直すかが変わります。
 
 | 設定 | こんなとき | 復号履歴の上限 | 主な処理 |
 | --- | --- | ---: | --- |

@@ -4,7 +4,7 @@
 
 **Hybrid is the default inference engine for [Voice Changer](https://github.com/yomihime/voice-changer).** Developed and maintained by [如月怜 (yomihime)](https://github.com/yomihime), it offers five RVC v2 presets for different listening and compute needs. Beatrice V2 rc.0 runs through ONNX.
 
-**Hybrid 1.19.0-rc.2** requires Client 1.0.0-rc.2 or later. For the new features, update to [Desktop RC 4](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0-rc.4) and select Hybrid, **TensorRT-RTX** and **PyTorch CUDA** in Server’s Components tab. RTX acceleration requires a compatible Ampere or newer RTX GPU. For RTX 20 series and other NVIDIA cards, use a compatible PyTorch CUDA build.
+Use **Hybrid 1.19.0** with [Desktop 1.0.0](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0) and select Hybrid, **TensorRT-RTX** and **PyTorch CUDA** in Server’s Components tab. RTX acceleration requires a compatible Ampere or newer RTX GPU. For RTX 20 series and other NVIDIA cards, use a compatible PyTorch CUDA build.
 
 In Client, Auto prioritizes TensorRT-RTX with Ultra Quality A, Quality E, Balanced D, Performance F or Ultra Performance G for standard 48 kHz RVC v2 PTH voices with F0. Use the default embedder with CUDA Graph on and pitch batching off. A supports up to 10 seconds of extra inference history.
 
@@ -18,7 +18,7 @@ Try a 200 ms block with your usual games open. If playback stays smooth, try 160
 
 ## What changes across the five presets?
 
-Start on E with a familiar phrase. Listen for the first consonant, a sustained high note and the breath at the end. Along with precision, each preset chooses how much history to use and which parts to recompute. This table describes the upcoming 1.19.0 build. The RC4 download differs.
+Start on E with a familiar phrase. Listen for the first consonant, a sustained high note and the breath at the end. Along with precision, each preset chooses how much history to use and which parts to recompute.
 
 | Preset | Best for | Decoder history cap | Processing |
 | --- | --- | ---: | --- |
