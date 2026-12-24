@@ -40,8 +40,9 @@ def model_paths(model, pretrain):
     }
 
 
-def short_pitch_enabled(tier):
-    return tier in ("D", "F", "G") and os.environ.get("VC_HYBRID_SHORT_PITCH", "1") != "0"
+def short_pitch_enabled(tier, *, rtx=False):
+    supported = tier in ("D", "F", "G") or (rtx and tier == "E")
+    return supported and os.environ.get("VC_HYBRID_SHORT_PITCH", "1") != "0"
 
 
 def tier_shape(name, block, tier):
@@ -641,7 +642,7 @@ class Runtime:
         self.index_tier = tier
         self.responsive_rms = tier == "A"
         self.focused_rms = tier in ("E", "D")
-        self.short_pitch_tier = tier if short_pitch_enabled(tier) else None
+        self._pitch_tier = tier if short_pitch_enabled(tier, rtx=rtx_preset(profile) == "cuda-all-e") else None
         self.cuda_dll_dir = cuda_dll_dir or os.environ.get("HYBRID_CUDA_DLL_DIR")
         self.parallel = os.environ.get("VC_HYBRID_PARALLEL", "") if profile == "cuda-vec" else ""
         if "VC_HYBRID_POLICY" in os.environ and (mix or profile in ROUTES) and profile != "cpu":
@@ -650,6 +651,13 @@ class Runtime:
             raise ValueError("Unknown Hybrid parallel mode")
         self.fallback = fallback
         self.close()
+
+    @property
+    def short_pitch_tier(self):
+        # RTX is selected after construction and can fall back during warmup.
+        if self._pitch_tier == "E" and (self.rtx_model is None or self.paths["vec"].name != "content_vec_500.onnx"):
+            return None
+        return self._pitch_tier
 
     def close(self):
         release_cuda = self.torch_cuda and bool(getattr(self, "_sessions", None))
@@ -750,17 +758,14 @@ class Runtime:
         preset = rtx_preset(self.profile)
         if preset == "cuda-all":
             return "a"
-        if preset == "cuda-all-g":
-            if name == "rvc":
-                return "g"
-            if name == "vec" and frames is not None:
-                if __package__:
-                    from . import rtx
-                else:
-                    import rtx
-                if rtx.g_queries_enabled(self.paths[name], frames, self.decoder_frames, self._waveform):
-                    return "g-query"
-        # Share the original E feature plan and FP32 pitch on E/D.
+        if preset == "cuda-all-g" and name == "rvc":
+            return "g"
+        if name == "vec" and frames is not None:
+            if __package__:
+                from . import rtx
+            else:
+                import rtx
+            return rtx.query_level(preset, self.paths[name], frames, self.decoder_frames, self._waveform)
         return self.transforms.get(name) if name in ("rvc", "f0") else None
 
     def _key(self, name, path, frames, *, rtx_source=None):

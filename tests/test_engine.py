@@ -577,7 +577,7 @@ class SingleStream(unittest.TestCase):
             self.assertEqual(self.sessions.feed["pitchf"].shape[1], size // HOP + 40)
 
     def test_short_pitch_revises_only_previous_untransposed_history(self):
-        for tier in ("D", "F", "G"):
+        for tier in ("D", "E", "F", "G"):
             win = Window(9600, short_pitch_tier=tier)
             state = Timeline(win, 0)
             raw = np.full((1, 32), 200, np.float32)
@@ -590,7 +590,7 @@ class SingleStream(unittest.TestCase):
             before = raw.copy()
             result = state.update_pitch(raw, -12)
             np.testing.assert_array_equal(raw, before)
-            np.testing.assert_allclose(state.pitch[-32:-29], 200 if tier == "D" else 204)
+            np.testing.assert_allclose(state.pitch[-32:-29], 200 if tier in ("D", "E") else 204)
             np.testing.assert_array_equal(state.pitch[-29:-27], [0, 420])
             np.testing.assert_array_equal(state.pitch[-23:], 210)
             np.testing.assert_array_equal(result[-20:], 105)

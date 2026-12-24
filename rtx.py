@@ -493,7 +493,7 @@ class Pipeline:
             # the CPU phase anchor and any subsequent indexed packet.
             raw.copy_(refine_high_pitch(raw, wave.flatten(), torch=torch))
         cur = hist[-raw.numel():]
-        if win.short_pitch and win.short_pitch_tier == "D":
+        if win.short_pitch and win.short_pitch_tier in ("D", "E"):
             cur[3:].copy_(raw[3:])
         elif win.short_pitch:
             n = raw.numel() - win.hop - 3
@@ -551,16 +551,41 @@ def sample_cuts(tail, level):
     return None
 
 
-def g_queries_enabled(path, frames, decoder_frames, tail):
-    # All sizes refer to the same 48 kHz, 200 ms / 3 s window. Never
-    # populate a full-window decoder from the 31-unit projection.
-    return (frames == 3080 * 48 and decoder_frames == 520 * 48 and tail == 40
-            and path.name == "content_vec_500.onnx" and resident_enabled("vec")
-            and os.environ.get("VC_HYBRID_G_QUERIES", "1") != "0")
+# Validated 48 kHz, 200 ms windows. Match both input lengths and the decoder
+# tail so no other route can read the zero-padded prefix of a shorter export.
+_QUERY_WINDOWS = {
+    "cuda-all-e": (10080 * 48, 3080 * 48, 60),
+    "cuda-all-d": (3080 * 48, 1720 * 48, 60),
+    "cuda-all-f": (3080 * 48, 920 * 48, 60),
+    "cuda-all-g": (3080 * 48, 520 * 48, 40),
+}
 
 
-def _g_queries(source):
-    """G only, 3 s context, 200 ms packet. Keep the public L12 output shape."""
+# Input positions, then (zero-based HuBERT layer, retained queries).
+_QUERY_LAYOUTS = {
+    "g-query": (165, ((6, 96), (9, 56), (11, 31))),
+    "e-query": (515, ((9, 320), (10, 240), (11, 159))),
+    "d-query": (165, ((11, 91),)),
+    "f-query": (165, ((6, 128), (9, 88), (11, 51))),
+}
+
+
+def query_level(preset, path, frames, decoder_frames, tail):
+    if (_QUERY_WINDOWS.get(preset) != (frames, decoder_frames, tail)
+            or path.name != "content_vec_500.onnx" or not resident_enabled("vec")):
+        return None
+    tier = preset[-1]
+    if os.environ.get(f"VC_HYBRID_{tier.upper()}_QUERIES", "1") == "0":
+        return None
+    level = tier + "-query"
+    # Each encoder unit supplies two 10 ms frames with a half-hop at both ends.
+    if _QUERY_LAYOUTS[level][1][-1][1] < (decoder_frames // 480 + 8) // 2 + 1:
+        return None
+    return level
+
+
+def _content_queries(source, level):
+    """Reduce query and FFN work while retaining the public L12 time axis."""
     import onnx
     from onnx import helper, numpy_helper
     if __package__:
@@ -580,7 +605,9 @@ def _g_queries(source):
 
     # Q and residual only. Key/value still see the full input of each layer.
     # Leave shared projection weights and the other profiles' graphs intact.
-    for index, keep in ((6, 96), (9, 56), (11, 31)):
+    positions, layers = _QUERY_LAYOUTS[level]
+    tag = "vc_" + level[0]
+    for index, keep in layers:
         prefix = f"/hubert/encoder/layers.{index}/"
         shape = nodes[prefix + "attention/Shape"]
         query, key, value = [nodes[prefix + f"attention/{part}_proj/MatMul"] for part in "qkv"]
@@ -589,7 +616,7 @@ def _g_queries(source):
         if (shape.op_type != "Shape" or residual.op_type != "Add" or residual.input[0] != signal
                 or any(n.op_type != "MatMul" or n.input[0] != signal for n in (query, key, value))):
             raise ValueError("Unknown HuBERT attention")
-        name = f"vc_g_query_{index}"
+        name = f"{tag}_query_{index}"
         args = [signal, constant(name + "_start", [-keep]), constant(name + "_end", [2147483647]),
                 constant(name + "_axis", [1])]
         extra.append(helper.make_node("Slice", args, [name]))
@@ -598,10 +625,9 @@ def _g_queries(source):
     last = nodes["/hubert/encoder/layers.11/final_layer_norm/Add_1"]
     if list(last.output) != ["unit12"] or any("unit12" in n.input and n.op_type != "Mul" for n in graph.node):
         raise ValueError("Unknown HuBERT output")
-    last.output[0] = "vc_g_units"
-    # 60 decoder frames read only the last 31 of 165 content positions.
-    pad = constant("vc_g_pad", [0, 165 - 31, 0, 0, 0, 0])
-    extra.append(helper.make_node("Pad", ["vc_g_units", pad], ["unit12"]))
+    last.output[0] = tag + "_units"
+    pad = constant(tag + "_pad", [0, positions - layers[-1][1], 0, 0, 0, 0])
+    extra.append(helper.make_node("Pad", [last.output[0], pad], ["unit12"]))
     del graph.value_info[:]
     graph.node.extend(extra)
     precision._sort(graph, True)
@@ -621,6 +647,8 @@ def _plan_key(version, uuid, name, frames, tail, trim, level=None):
         key += ("sample-fusion-v1", sample_cuts(tail, level))
     if level == "g-query":
         return key + ("g-query-v1",)
+    if level in _QUERY_LAYOUTS:
+        return key + (level + "-v1", _QUERY_LAYOUTS[level])
     if level == "a":
         return key + ("fp32-no-tf32-v1",)
     return key + ("mixed-v1", level) if level else key
@@ -661,8 +689,8 @@ def stage_source(api, name, path, frames, tail, level, *, fused=True):
     else:
         source = (api._tail_graph(path, frames, tail, crop_stages=trim_residuals(tail, level), fast=level == "g",
                                   precise_cuts=precise_cuts(tail, level)) if tail else path.read_bytes())
-    if level == "g-query" and name == "vec":
-        return _g_queries(source)
+    if level in _QUERY_LAYOUTS and name == "vec":
+        return _content_queries(source, level)
     if not level or level == "a":
         return source
     if __package__:
@@ -692,7 +720,7 @@ def load_stage(api, name, path, frames, ordinal, tail, level=None, *, pipeline=F
         except Exception as exc:
             # Drop failed contexts and their traceback before the full-size retry.
             reason = type(exc).__name__
-        if level == "g-query":
+        if level in _QUERY_LAYOUTS:
             # A different encoder export or a failed build must never feed
             # padded features to a graph expecting full history.
             args = api, name, path, frames, ordinal, tail, None, pipeline, workspace
@@ -743,7 +771,7 @@ def _load_stage(api, name, path, frames, ordinal, tail, level, pipeline, workspa
                 pass
         if not stage:
             if encoder:
-                source = _g_queries(encoder.graph) if level == "g-query" else encoder.graph
+                source = _content_queries(encoder.graph, level) if level in _QUERY_LAYOUTS else encoder.graph
                 bindings = {**shapes, **{k: tuple(v.shape) for k, v in encoder.views.items()}}
             else:
                 source = stage_source(api, name, path, frames, tail, level, fused=fused)
@@ -756,8 +784,9 @@ def _load_stage(api, name, path, frames, ordinal, tail, level, pipeline, workspa
             _store(target, plan)
     return stage, dict(device="CUDA", runtime="tensorrt-rtx", acceleration="graph", stateless=True,
                        version=trt.__version__, inputs=shapes, runtimeCacheHit=stage.hit,
-                       graphPrecision="a" if level == "g-query" else level or "a", disableTF32=level == "a",
-                       **({"contentQueryLengths": [96, 56, 31]} if level == "g-query" else {}),
+                       graphPrecision="a" if level in _QUERY_LAYOUTS else level or "a", disableTF32=level == "a",
+                       **({"contentQueryLengths": [n for _, n in _QUERY_LAYOUTS[level][1]]}
+                          if level in _QUERY_LAYOUTS else {}),
                        **({"sampleCuts": list(sample_cuts(tail, level))}
                           if fused and name == "rvc" and sample_cuts(tail, level) else {}),
                        **({"residentWeightBytes": encoder.nbytes} if encoder else {}),
