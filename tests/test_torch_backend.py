@@ -13,6 +13,29 @@ from hybrid.hybrid_worker import Runtime
 from hybrid.tests.test_worker_fixture import Engine, Options
 
 
+class PolyphaseTests(unittest.TestCase):
+    def test_padding_and_bias_on_cpu(self):
+        try:
+            from hybrid import torch_backend as backend
+            import torch
+        except ImportError:
+            self.skipTest("Optional PyTorch")
+        with torch.random.fork_rng(devices=[]), torch.inference_mode():
+            torch.manual_seed(28)
+            layers = [torch.nn.ConvTranspose1d(4, 3, step * 2, stride=step, padding=step // 2)
+                      for step in (12, 10, 2, 2)]
+            decoder = SimpleNamespace(ups=layers)
+            with patch.object(backend, "_standard_residuals", return_value=True):
+                bank = backend._polyphase_bank(decoder)
+                for layer, packed in zip(layers, bank, strict=True):
+                    for length in (1, 11):
+                        x = torch.randn(1, 4, length)
+                        torch.testing.assert_close(backend._polyphase_up(x, packed), layer(x))
+                layers[0].padding = (0,)
+                self.assertIsNone(backend._polyphase_bank(decoder))
+
+
+
 class Hip(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {

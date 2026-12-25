@@ -1,8 +1,8 @@
-# Hybrid 1.19.0
+# Hybrid · ビルドとテスト
 
 [日本語](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md)
 
-[Voice Changer](https://github.com/yomihime/voice-changer) の `hybrid` サブモジュールとして使用します。Windows x64 の開発環境を準備した親リポジトリで下のコマンドを実行します。共有モデル管理、変換モジュール、依存関係のロック、パッケージ作成ツールは親リポジトリが提供します。アプリの再ビルドは不要です。
+[Voice Changer](https://github.com/yomihime/voice-changer) の `hybrid` サブモジュールとして使用します。Windows x64 の開発環境を準備した親リポジトリで下のコマンドを実行します。共有モデル管理、変換モジュール、依存関係のロック、パッケージ作成ツールは親リポジトリが提供します。対象のバージョンは [VERSION](VERSION) で確認できます。
 
 <a id="zh"></a>
 ## 构建与测试
@@ -16,7 +16,7 @@ Check out this repository as `hybrid` under a matching Windows x64 Voice Changer
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m unittest discover -s hybrid/tests
-.\.venv\Scripts\python.exe -B hybrid/build.py dist/hybrid-1.19.0
+.\.venv\Scripts\python.exe -B hybrid/build.py dist/hybrid-local
 ```
 
 ### TensorRT-RTX · Windows x64
@@ -39,11 +39,11 @@ With 200 ms blocks the two front ends run in parallel and the decoder reuses the
 
 When multiple streams use the same encoder, the decoder gets separate scratch space so the next stream can encode concurrently. Weights remain shared.
 
-Hybrid 1.19 対応の Server で `torch-rtx-cuda` を選びます。選択したときだけ CUDA 13 版の `tensorrt-rtx-cu13-bindings` と `tensorrt-rtx-cu13-libs` を追加します。どちらも 1.8.2.18 に固定し、配布 ZIP に NVIDIA のバイナリやコンパイル済みモデルは含めません。自動選択は [Ampere 以降の RTX](https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/getting-started/support-matrix.html) を対象とします。
+Hybrid 1.20 対応の Server では [単体構成](RTX_NATIVE.md) に `rtx-only`、PyTorch CUDA との併用に `torch-rtx-cuda` を選びます。選択したときだけ CUDA 13 版の `tensorrt-rtx-cu13-bindings` と `tensorrt-rtx-cu13-libs` を追加します。どちらも 1.8.2.18 に固定し、配布 ZIP に NVIDIA のバイナリやコンパイル済みモデルは含めません。自動選択は [Ampere 以降の RTX](https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/getting-started/support-matrix.html) を対象とします。
 
-选择 `torch-rtx-cuda` 会同时安装 PyTorch CUDA。用 `torch-rtx-all` 可另外保留 ONNX Runtime CUDA 和 OpenVINO。仅加载本机生成的编译缓存，目录为数据目录下的 `cache/tensorrt-rtx`，容量上限 2 GiB。
+Hybrid 1.20 的[独立版](RTX_NATIVE.md#zh)使用 `rtx-only`。选择 `torch-rtx-cuda` 会同时安装 PyTorch CUDA。用 `torch-rtx-all` 可另外保留 ONNX Runtime CUDA 和 OpenVINO。仅加载本机生成的编译缓存，目录为数据目录下的 `cache/tensorrt-rtx`，容量上限 2 GiB。
 
-Choose `torch-rtx-cuda` to install the accelerator alongside PyTorch CUDA. Use `torch-rtx-all` to retain ONNX Runtime CUDA and OpenVINO too. The worker keeps up to 2 GiB of locally compiled plans and runtime caches in `cache/tensorrt-rtx` under its data directory.
+Use `rtx-only` with Hybrid 1.20 for the [standalone runtime](RTX_NATIVE.md#en). Choose `torch-rtx-cuda` to install the accelerator alongside PyTorch CUDA. Use `torch-rtx-all` to retain ONNX Runtime CUDA and OpenVINO too. The worker keeps up to 2 GiB of locally compiled plans and runtime caches in `cache/tensorrt-rtx` under its data directory.
 
 TensorRT-RTX のディスクキャッシュは既定で有効です。システムメモリへの保存は既定でオフです。変更するにはサービスを停止し、Server の推論設定を開きます。
 
@@ -54,11 +54,11 @@ TensorRT-RTX caches compiled plans on disk by default. Its system RAM cache is o
 <a id="torch-cuda"></a>
 ### PyTorch CUDA · RVC v2 PTH
 
-Windows x64、Python 3.12、CUDA 13.0 対応ドライバー向けの開発用構成です。標準の特徴抽出と音高推定を使い、PTH を直接読み込みます。ONNX Runtime と OpenVINO は不要です。標準の前処理モデルを読むために `onnx` は使います。1.16 対応の Server からも導入できます。
+Windows x64、Python 3.12、CUDA 13.0 対応ドライバー向けの開発用構成です。標準の特徴抽出と音高推定を使い、PTH を直接読み込みます。ONNX Runtime と OpenVINO は不要です。標準の PT は直接読み込み、変換と旧形式の読み込みに `onnx` を使います。
 
-纯 CUDA 使用独立环境、标准前端和原始 RVC v2 PTH，不需要 ONNX Runtime 或 OpenVINO。仍需 `onnx` 读取前端权重。单独安装时不支持自定义嵌入器、纯 ONNX 音色和 Beatrice。支持 1.16 的 Server 也可安装。
+纯 CUDA 使用独立环境、标准前端和原始 RVC v2 PTH，不需要 ONNX Runtime 或 OpenVINO。标准 PT 直接读取，`onnx` 用于转换和旧格式兼容。单独安装时不支持自定义嵌入器、纯 ONNX 音色和 Beatrice。
 
-For dedicated and shared RVC v2 PTH sessions with the standard front ends. This Windows x64 lock needs Python 3.12 and a CUDA 13.0 compatible driver. It includes the ONNX file reader, with no ONNX Runtime or OpenVINO. Server builds supporting 1.16 also offer this environment. Custom embedders, ONNX-only voices and Beatrice require another configuration.
+For dedicated and shared RVC v2 PTH sessions with the standard front ends. This Windows x64 lock needs Python 3.12 and a CUDA 13.0 compatible driver. It includes the ONNX file reader, with no ONNX Runtime or OpenVINO. Standard PT files load directly. Custom embedders, ONNX-only voices and Beatrice require another configuration.
 
 親リポジトリのルートで実行します。依存関係のインストール時のみダウンロードが発生します。
 在主仓库根目录运行。仅安装依赖的命令会下载文件。
@@ -69,7 +69,7 @@ py -3.12 -m venv .runtime/torch-cuda
 & ./.runtime/torch-cuda/Scripts/python.exe -m pip install -r ./hybrid/windows-torch-cuda.lock
 ```
 
-Host の準備済み Python を使い、標準の `content_vec_500.onnx` と `rmvpe.onnx` を含むフォルダーを指定します。
+Host の準備済み Python を使い、標準の `hubert_base.pt` と `rmvpe.pt` を含むフォルダーを指定します。
 用已配置的 Host 环境启动，预训练目录应包含上述两个标准权重。
 Use the prepared Host interpreter. Set the pretrain folder to the directory containing both standard weights. The example uses a separate model library.
 
@@ -93,12 +93,12 @@ On Windows, use the Hybrid ORT CPU environment with a matching AMD driver and Py
 
 ```sh
 python -m hybrid.rocm
-python -m hybrid.rocm --stage vec --model path/to/content_vec_500.onnx --frames 9600 --tier e
-python -m hybrid.rocm --stage f0 --model path/to/rmvpe.onnx --frames 9600 --tier e
+python -m hybrid.rocm --stage vec --model path/to/hubert_base.pt --frames 9600 --tier e
+python -m hybrid.rocm --stage f0 --model path/to/rmvpe.pt --frames 9600 --tier e
 python -m hybrid.rocm --stage rvc --model path/to/voice.pth --frames 9600 --tier e
 
 # Optional HIP Graph check for PyTorch HIP. Compare the result with the eager run above.
-python -m hybrid.rocm --stage vec --model path/to/content_vec_500.onnx --frames 9600 --tier e --hip-graph
+python -m hybrid.rocm --stage vec --model path/to/hubert_base.pt --frames 9600 --tier e --hip-graph
 
 # MIGraphX only
 python -m hybrid.rocm --stage rvc --model path/to/decoder.onnx --frames 23040
@@ -208,7 +208,7 @@ Host のルートから標準の RVC v2 PTH と 48 kHz モノラル PCM16 WAV �
 
 ```powershell
 python -m hybrid.tests.benchmark_residuals voice.pth pretrain speech.wav comparison --mask grouped 7776 6666
-python -m hybrid.tests.benchmark_pitch_phase pretrain/rmvpe.onnx speech.wav --block 200
+python -m hybrid.tests.benchmark_pitch_phase pretrain/rmvpe.pt speech.wav --block 200
 ```
 
 最初のコマンドは各段の分岐を幅 3・7・11 の順に 1・2・4 で表す。各桁が 1 段に対応し、7 は全分岐、6 は幅 7 と 11 を使う。`--mask` を省くと各分岐を一つずつ外す。`grouped` は全分岐のまま畳み込みをまとめる。二つ目は FP32 を基準に、G とエンコーダーの残差加算だけを FP32 に戻す案を比較する。音高判定の差と次のブロックに残る位相差を別々に表示する。
@@ -240,6 +240,85 @@ OpenVINO GPU の発振器で分割累積を使うと `pipelineInfo.stages.rvc.ph
 OpenVINO GPU 使用分块相位累加时，`pipelineInfo.stages.rvc.phaseTile` 为 160。编译失败会在同一设备重试，原因见 `phaseTileFallback`。设置 `VC_HYBRID_PARALLEL_FRONT=0` 可对照 CPU 串行前端。NPU 和 ROCm 为实验性适配，尚未实机验证。
 
 On OpenVINO GPU, `pipelineInfo.stages.rvc.phaseTile` is 160 when the oscillator uses a tiled scan. A compilation failure triggers a retry on the same device and records the reason in `phaseTileFallback`. Set `VC_HYBRID_PARALLEL_FRONT=0` to compare serial CPU front ends. NPU and ROCm are experimental and unverified on hardware.
+
+### OpenVINO CPU の履歴 · CPU 历史复用 · CPU history reuse
+
+Server 起動前に `VC_HYBRID_OV_HISTORY=1` を指定すると、OpenVINO CPU の E / D / F / G で履歴を再利用できます。対象は全段 CPU、`hubert_base.pt`、200 ms ブロック、3 秒または 10 秒の履歴です。下表の幅だけ末尾を再計算します。発話の再開時は最初の 3 ブロックを丸ごと計算します。例外は G の 400 ms で、履歴が有効な場合や初期履歴が完全な無音の場合に限り、末尾を 32 から 64 フレームに広げて再計算します。メモリ使用量や起動時間は環境によって変わり、声色に差が出ることもあります。初期設定はオフです。変数を削除して再起動すると元に戻ります。G は履歴 3 秒なら 400 ms にも対応します。初回用と差分用のグラフと共有セッションで 通常は 73 個の FP16 投影行列を共有し、履歴は音声ごとに保持します。
+
+启动 Server 前设置 `VC_HYBRID_OV_HISTORY=1` 可试用 OpenVINO CPU 增量推理。仅适用于全部阶段选 CPU 的 E、D、F、G 档、`hubert_base.pt`、200 ms 分块及 3 秒或 10 秒历史。按下表刷新末尾特征，重新开口的前三块通常完整计算。G 档 400 ms 在已有有效历史或初始历史全零时，前三块将末尾刷新范围从 32 帧扩大到 64 帧。内存占用和启动时间因环境而异，音色也可能略有变化。默认关闭，删除变量并重启即可还原。G 档在 3 秒历史下还支持 400 ms。常规路径的完整图、增量图及共享会话共用 73 个 FP16 投影矩阵，各路历史独立。
+
+Set `VC_HYBRID_OV_HISTORY=1` before starting Server to try incremental OpenVINO CPU inference. It requires an all-CPU E, D, F or G preset with `hubert_base.pt`, 200 ms blocks and 3 or 10 seconds of history. The table shows how much of the tail is refreshed. The first three blocks after a gap normally use full computation. On G at 400 ms, a valid history or an all-zero initial prefix lets those three blocks refresh 64 frames instead of the usual 32. Memory use and startup time vary by system. The voice may sound slightly different. Off by default. Unset and restart to restore normal processing. G also supports 400 ms blocks with 3 s of history. Outside the compact F and G paths, the full and incremental graphs and their forks share 73 FP16 projection matrices. Each stream has its own history.
+
+| Profile | Layers 1–8 (20 ms frames) | Layers 9–12 |
+|---|---:|---:|
+| `mix-c-c-c-qe` | 128 | 32 |
+| `mix-c-c-c-qd` / `mix-c-c-c-qf` | 64 | 64 |
+| `mix-c-c-c-qg` | 32 | 32 |
+
+`pipelineInfo.stages.vec.historyRing` · `historyBytes` · `historyFallback` · `sharedProjectionBytes`
+
+Server CLI (OpenVINO / ONNX Runtime)
+
+- `VC_HYBRID_CPU_THREADS=0` (auto) or `1`–`64` (inference thread limit).
+- `VC_HYBRID_CPU_CORES=auto` / `p` / `e` / `lpe` / `llcN` (Windows, one processor group). For example, `llc1` selects cache group #1 if Windows exposes multiple last-level caches. The index is local to Windows, not a physical CCD number. A manual thread limit prefers distinct physical cores and, within each efficiency tier, fills the largest available cache group first. Auto with no limit leaves affinity unchanged. Reselect unavailable groups after hardware changes.
+
+### OpenVINO CPU · 計算グラフの切り替え / 可选计算图 / Optional graphs
+
+標準では、48 kHz RVC の生成窓が 60 フレームまたは G の 80 フレームのとき、CPU は 4 段のアップサンプリングを多相行列積に変換します。全段 CPU の G で標準の `rmvpe.pt` と音高窓（31 フレーム、400 ms では 63 フレーム）を使うときは、深部の畳み込み 51 層を INT8 にします。未対応のグラフでは通常の計算に戻ります。音高の判定にわずかな差が出ることがあります。
+
+`VC_HYBRID_OV_CPU_PLAN` を指定すると標準動作を上書きできます。変数を削除して Server を再起動すると標準に戻ります。
+
+- `off` · 上記の変換を使いません。
+- `polyphase` · 多相変換だけを使います。
+- `tiles` · 全段 CPU、G、200 ms、履歴 3 秒、差分推論で投影行列を 768 行ずつ処理します。
+- `both` · `tiles` と `polyphase` を使います。深部の INT8 は使いません。
+
+默认对符合条件的 48 kHz RVC 解码器（60 帧或 G 档 80 帧生成窗口）使用多相融合。全 CPU 的 G 档使用标准 `rmvpe.pt` 和 31 帧音高窗口（400 ms 时为 63 帧）时，还会把深层 51 个卷积转为 INT8。音高判定可能略有变化。不支持时回退。用 `off` 关闭两项，`polyphase` 只用多相融合，`tiles` 只做投影分块（全 CPU、G、200 ms、3 秒历史、增量推理），`both` 组合后两项。删除变量并重启 Server 恢复默认。
+
+Supported 48 kHz RVC decoders with a 60-frame synthesis window or an 80-frame G window use polyphase upsampling on CPU. All-CPU G with the standard `rmvpe.pt` and a 31-frame pitch window (63 at 400 ms) also uses INT8 for 51 deep convolutions. Pitch decisions can differ slightly. Unsupported graphs fall back independently. Override with `off` for neither, `polyphase` for upsampling alone, `tiles` for 768-row projection tiles alone (all-CPU G, 200 ms, 3 s, incremental), or `both` for tiles and polyphase. Unset and restart Server to restore defaults.
+
+全段 CPU の G（200 / 400 ms）では、対応する 48 kHz RVC v2 の残差畳み込み 72 層を INT8 で実行します。最終 18 層では、モデルごとに合成入力からチャンネル別の振幅を求め、重みとのバランスを取ります。校正やコンパイルに失敗すると 54 層、続いて浮動小数点へ戻ります。`VC_HYBRID_OV_Q72=0` で最終段を FP32 に、`VC_HYBRID_OV_CPU_PLAN=floatdecoder` でデコーダー全体を浮動小数点に戻せます。
+
+全 CPU G 档、200 或 400 ms、支持的 48 kHz RVC v2 使用 72 层残差卷积 INT8。末级 18 层以合成输入逐通道校准，平衡激活值和权重的范围。校准或编译失败时先回退到 54 层，再回退到浮点。`VC_HYBRID_OV_Q72=0` 保持末级 FP32，`VC_HYBRID_OV_CPU_PLAN=floatdecoder` 只关闭解码器量化。
+
+On supported all-CPU G graphs (48 kHz RVC v2, 200 or 400 ms), 72 residual convolutions use INT8. Eight synthetic probes measure activation peaks. The last 18 layers balance input channels against their weights before quantization. Calibration or compilation failure retries 54 layers, then float. Set `VC_HYBRID_OV_Q72=0` for a float final stage or `VC_HYBRID_OV_CPU_PLAN=floatdecoder` to disable decoder quantization. Inspect `pipelineInfo.stages.rvc` for `decoderInt8`, `decoderCalibration`, `channelFallback` and `decoderInt8Fallback`.
+
+OpenVINO GPU では対応する 48 kHz デコーダーの多相アップサンプリングと、60 / 80 フレーム窓の受容野に合わせた切り詰めを各プリセットで使えます。`VC_HYBRID_OV_GPU_POLYPHASE=0` で従来の経路に戻せます。NPU と ROCm の新しい処理は実機未検証です。`VC_HYBRID_EXPERIMENTAL_DECODER=1` で試せます。
+
+OpenVINO GPU 各档对支持的 48 kHz 解码器使用多相上采样，60 / 80 帧窗口可按感受野精准裁剪。设 `VC_HYBRID_OV_GPU_POLYPHASE=0` 可恢复原路径。NPU 与 ROCm 的新解码路径未经实机验证，需显式设置 `VC_HYBRID_EXPERIMENTAL_DECODER=1`。
+
+OpenVINO GPU uses polyphase upsampling on compatible 48 kHz decoders and precise receptive-field cuts for 60/80-frame windows across presets. Set `VC_HYBRID_OV_GPU_POLYPHASE=0` to restore the previous path. Experimental NPU and ROCm paths require `VC_HYBRID_EXPERIMENTAL_DECODER=1`. NPU targets 64 INT8 layers in those windows (offline option `--experimental-decoder`). ROCm protects eight sensitive convolutions from autocast on the mixed-precision PTH path. Neither has been verified on physical target hardware.
+
+### 内蔵 GPU で CPU の負荷を抑える · 核显低 CPU 占用 · Integrated GPU with light CPU assistance
+
+試すには Server の起動前に `VC_HYBRID_OV_IGPU=1` を設定し、D / F / G の 3 段すべてで同じ OpenVINO 内蔵 GPU（混合精度）を選びます。対応する 48 kHz モデルでは、CPU の使用が許可されていれば、正弦波の生成だけを CPU 1 スレッドで処理します。標準の PT 重みと 3 秒の履歴では、200 ms（G は 400 ms も）で特徴量を再利用できます。200 ms では音高推定の一部を INT8 で実行します。初回の準備は長くなり、声の細部が変わることがあります。既定はオフです。
+
+实验开关 `VC_HYBRID_OV_IGPU=1` 在 Server 启动前设置。D / F / G 三阶段需选择同一块 OpenVINO 核显和混合精度。对于支持的 48 kHz 模型，允许使用 CPU 时只把正弦激励交给单线程 CPU。标准 PT 权重、3 秒历史、200 ms 分块（G 还支持 400 ms）可复用内容特征。200 ms 时会尝试音高网络深层 INT8。首次编译更久，声音细节可能变化。默认关闭。
+
+Set `VC_HYBRID_OV_IGPU=1` before starting Server to opt in. Select the same integrated OpenVINO GPU with mixed precision for all three stages in D, F or G. For supported 48 kHz models only the sine source runs on one CPU thread when permitted. Standard PT weights and 3 s history allow feature reuse at 200 ms (also 400 ms in G). At 200 ms, the pitch model attempts deep INT8 convolutions. Initial compilation can take longer and voice details may change. Check `integrated`, `refreshFrames`, `phaseDevice`, `deepInt8` and `integratedFallback` in the relevant stages. Unset the flag and restart to restore defaults.
+
+200 ms では、内蔵 GPU に各ストリーム専用の履歴を 2 面用意し、読み出しと書き込みを交互に切り替えます。D / F / G の更新幅は 64 / 48 / 32 フレームで、話し始めの 3 ブロックは 64 フレームです。D と F は励振信号の畳み込みを隣接する区間の行列積に置き換えます。インデックスが 64 MiB 以下なら、混合が 0 でも準備中に読み込むことがあります。混合率は変わりません。
+
+200 ms 时每路各有两组核显历史缓存，交替读写。D / F / G 分别刷新 64 / 48 / 32 帧，开口前 3 块统一用 64 帧。D 和 F 把激励下采样卷积改写为相邻窗口的矩阵乘。即使索引混合为 0，也会尝试提前读取不超过 64 MiB 的索引，混合比例保持不变。
+
+At 200 ms each stream alternates between two private GPU history buffers. D / F / G refresh 64 / 48 / 32 frames, using 64 for the first three blocks at onset. D and F evaluate excitation downsampling with matrix products over adjacent windows. An index up to 64 MiB may be primed at startup even at zero mix. This leaves the mix unchanged. Check `residentHistory`, `residentFallback` and `packedSource` on the relevant stages. Unsupported remote tensors fall back to host history. A failed update retries the current block with the full graph.
+
+### ContentVec · OpenVINO CPU
+
+RVC の自動選択で全段 CPU を使う場合は G から始めます。全段 OpenVINO CPU、G（200 / 400 ms）または F（200 ms）、履歴 3 秒、標準の `hubert_base.pt` では、8 種類の合成音で入力範囲を測ります。F は第 4・6・8・10・11・12 層を浮動小数点で残し、ほかの 6 層の FFN 投影 12 個を INT8 にします。G は先頭 9 層の FFN 投影 18 個に INT8 を使い、末尾 3 層は FP16 の重みと浮動小数点演算を残します。差分推論では初回と差分で同じグラフを使い、履歴は各音声に分けます。`VC_HYBRID_OV_CPU_PLAN=floatcontent` で音高とデコーダーの高速化を残したまま、特徴抽出を元に戻せます。
+
+全 CPU 的 RVC 自动档从 G 开始。全程 OpenVINO CPU、G 档（200 或 400 ms）或 F 档（200 ms）、3 秒历史和标准 `hubert_base.pt` 下，用 8 组合成信号校准。F 档保留第 4、6、8、10、11、12 层的浮点运算，另外 6 层的 12 个前馈投影用 INT8。G 档前 9 层的 18 个前馈投影用 INT8，末三层保留 FP16 权重与浮点运算。开启增量推理后，完整刷新和增量共用一张计算图，每路历史独立。设为 `floatcontent` 可保留音高和解码优化，单独还原内容特征路径。
+
+Automatic all-CPU RVC starts at G. For OpenVINO CPU throughout, G (200 or 400 ms) or F (200 ms), 3 seconds of history and the standard `hubert_base.pt`, eight synthetic signals calibrate activation ranges. F keeps layers 4, 6, 8, 10, 11 and 12 in floating point and uses INT8 for the 12 feed-forward projections in the other layers. On G the first nine layers use INT8 for 18 feed-forward projections. The last three retain FP16 weights and floating-point arithmetic. Incremental mode shares one compiled graph across full and partial refreshes with independent history per stream. Set `VC_HYBRID_OV_CPU_PLAN=floatcontent` to keep only the pitch and decoder optimizations. Inspect `pipelineInfo.stages.vec.contentInt8` and `sharedContentGraph`.
+
+Check `pipelineInfo.stages.rvc.polyphase`, `pipelineInfo.stages.f0.deepInt8` and `pipelineInfo.stages.vec.projectionTileRows` for actual use.
+
+ローカルの重みで照合 · 使用本地权重核对 · Optional parity test (OpenVINO CPU + ONNX Runtime)
+
+```powershell
+$env:VC_TEST_HUBERT_PT = (Resolve-Path .\hubert_base.pt).Path
+python -m unittest hybrid.tests.test_ov_history
+```
 
 ### 発話の再開 · 静音唤醒 · Wake-up checks
 
@@ -286,7 +365,7 @@ python -m hybrid.ov_gpu --clear-cache
 ### 別の場所から · 独立检出 · Separate checkout
 
 ```powershell
-python build.py dist/hybrid-1.19.0 --host E:\src\voice-changer
+python build.py dist/hybrid-local --host E:\src\voice-changer
 ```
 
-`VERSION` → `rvc-hybrid-engine-1.19.0-windows-x64-cpu.zip` + `SHA256SUMS`
+[`VERSION`](VERSION) → `rvc-hybrid-engine-<version>-windows-x64-cpu.zip` + `SHA256SUMS`

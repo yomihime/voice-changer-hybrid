@@ -1,4 +1,4 @@
-"""Single-stream ONNX sessions for fixed-size, 48 kHz RVC blocks."""
+"""Hybrid inference sessions for fixed-size, 48 kHz RVC blocks."""
 
 import os
 import re
@@ -32,10 +32,27 @@ PROFILES = {
 OUTPUTS = {"vec": "unit12", "f0": "pitchf", "rvc": "audio"}
 
 
+def front_path(pretrain, name):
+    pt, legacy = (("hubert_base.pt", "content_vec_500.onnx") if name == "vec" else ("rmvpe.pt", "rmvpe.onnx"))
+    path = Path(pretrain) / pt
+    return path if path.is_file() else path.with_name(legacy)
+
+
+def graph_path(name, path):
+    path = Path(path)
+    if name not in ("vec", "f0") or path.suffix.lower() != ".pt":
+        return path
+    if __package__:
+        from .front_graph import convert
+    else:
+        from front_graph import convert
+    return convert(name, path)
+
+
 def model_paths(model, pretrain):
     return {
-        "vec": Path(pretrain) / "content_vec_500.onnx",
-        "f0": Path(pretrain) / "rmvpe.onnx",
+        "vec": front_path(pretrain, "vec"),
+        "f0": front_path(pretrain, "f0"),
         "rvc": Path(model),
     }
 
@@ -200,10 +217,179 @@ def _tail_graph(path, frames, waveform_frames, *, crop_stages=False, precise_cut
     return waveform_tail(source, waveform_frames, crop_stages=crop_stages, precise_cuts=precise_cuts, fast=fast)
 
 
-def _openvino(core, name, path, frames, device, *, half=False, waveform_frames=None, mixed=None):
+def _channel_plan():
+    return os.environ.get("VC_HYBRID_OV_Q72", "1") == "1"
+
+
+def _cpu_plan():
+    return os.environ.get("VC_HYBRID_OV_CPU_PLAN", "auto")
+
+
+# Peak absolute input per convolution in the standard RMVPE 31-frame graph.
+# Calibrated over 30 speech blocks (neutral and expressive). Bind to exporter
+# IDs, never to iteration order. Preserve the shallow layers and recurrent head.
+_DEEP_PITCH_LIMITS = {
+    89: 12.0113707, 91: 4.81219673, 93: 12.0113707, 95: 14.1840153,
+    97: 4.79588795, 100: 14.1840153, 102: 3.92837381, 105: 14.5680742,
+    107: 3.48261881, 111: 8.86019611, 113: 2.52083802, 115: 8.86019611,
+    117: 13.6609068, 119: 2.05873585, 122: 14.4089098, 124: 2.10984612,
+    127: 15.2607517, 129: 1.95028377, 132: 16.2541027, 134: 1.84132993,
+    137: 17.6076813, 139: 2.06125093, 142: 17.6665001, 144: 1.99992681,
+    147: 17.6665001, 149: 2.36204267, 152: 17.8416557, 154: 2.00346065,
+    157: 18.2493114, 159: 2.15829921, 162: 18.2493114, 164: 2.00671172,
+    167: 19.0647984, 169: 1.9653337, 172: 19.0647984, 174: 2.07849693,
+    177: 19.9669189, 179: 2.03094053, 182: 19.9669189, 184: 2.16413999,
+    187: 19.9669189, 189: 2.10290337, 195: 14.5791569, 197: 3.34868145,
+    199: 14.5791569, 201: 36.8864746, 203: 2.75228882, 206: 36.8864746,
+    208: 2.47017717, 211: 36.8864746, 213: 2.54745078,
+}
+
+
+def _quantize_deep_pitch(model, ov):
+    targets = {}
+    for node in model.get_ordered_ops():
+        if node.get_type_name() != "Convolution":
+            continue
+        match = re.fullmatch(r"/rmvpe/model/unet/(?:encoder/layers[.]4|intermediate|decoder/layers[.]0)"
+                             r"/Conv_b([0-9]+)/WithoutBiases", node.friendly_name)
+        if not match:
+            continue
+        index = int(match[1])
+        x, w = node.input_values()
+        if (index in targets or w.get_node().get_type_name() != "Constant"
+                or x.element_type != ov.Type.f32 or w.element_type != ov.Type.f32
+                or len(w.shape) != 4):
+            raise ValueError("Unsupported pitch convolution")
+        targets[index] = node
+    if targets.keys() != _DEEP_PITCH_LIMITS.keys():
+        raise ValueError("Unexpected RMVPE layout")
+    fq = ov.opset13.fake_quantize
+    for index, node in targets.items():
+        x, w = node.input_values()
+        peak = np.float32(_DEEP_PITCH_LIMITS[index])
+        # Symmetric per-output-channel weights and per-tensor activations.
+        scale = np.maximum(np.abs(w.get_node().data).max(axis=(1, 2, 3), keepdims=True), np.float32(1e-8))
+        node.input(0).replace_source_output(fq(x, -peak, peak, -peak, peak, 255).output(0))
+        node.input(1).replace_source_output(fq(w, -scale, scale, -scale, scale, 255).output(0))
+    model.validate_nodes_and_infer_types()
+    return len(targets)
+
+
+def _npu_decoder(core, model, ov):
+    # CPU synthetic calibration only. The live graph must still compile
+    # entirely for the requested NPU. Leave sensitive residuals in float.
+    if __package__:
+        from . import ov_decoder
+    else:
+        import ov_decoder
+    if model.input("feats").shape[1] not in (60, 80):
+        return 0
+    nodes = ov_decoder._decoder_layers(model, ov, count=72)
+    chosen = [node for i, node in enumerate(nodes) if not 60 <= i < 68]
+    cfg = dict(INFERENCE_PRECISION_HINT="f32", INFERENCE_NUM_THREADS=_cpu_threads("rvc"), NUM_STREAMS=1)
+    limits = ov_decoder._calibrate_decoder(core, model, chosen, ov, cfg)
+    if not np.all(np.isfinite(limits) & (limits > 1e-6) & (limits < 1e5)):
+        raise ValueError("Invalid NPU decoder calibration")
+    ov_decoder._apply_decoder_ranges(chosen, limits, ov)
+    return len(chosen)
+
+
+def _accelerator_plan(device):
+    if device == "NPU":
+        return os.environ.get("VC_HYBRID_EXPERIMENTAL_DECODER") == "1"
+    return device.startswith("GPU.") and os.environ.get("VC_HYBRID_OV_GPU_POLYPHASE", "1") == "1"
+
+
+def _polyphase_decoder(model, ov):
+    """Write upsampling phases as adjacent matrix columns for the 48 kHz generator."""
+    nodes = [node for node in model.get_ordered_ops() if node.get_type_name() == "ConvolutionBackpropData"]
+    if len(nodes) != 4:
+        return False
+    for node, step in zip(nodes, (12, 10, 2, 2)):
+        attrs = node.get_attributes()
+        if (len(node.input_values()) != 2 or attrs["strides"] != [step] or attrs["dilations"] != [1]
+                or attrs["auto_pad"] != "explicit" or attrs["output_padding"] != [0]
+                or attrs["pads_begin"] != [step // 2] or attrs["pads_end"] != [step // 2]):
+            return False
+        x, w = node.input_values()
+        if (w.get_node().get_type_name() != "Constant" or x.partial_shape.is_dynamic
+                or x.element_type not in (ov.Type.f32, ov.Type.f16) or w.element_type != x.element_type
+                or len(w.shape) != 3 or len(x.shape) != 3 or x.shape[0] != 1
+                or w.shape[0] != x.shape[1] or w.shape[2] != step * 2):
+            return False
+    ops = ov.opset13
+    for node in nodes:
+        x, w = node.input_values()
+        channels, outputs, kernel = w.shape
+        length, step = x.shape[2], kernel // 2
+        # Phase r gets kernel[r + step] from the previous input and
+        # kernel[r] from the current one. Fold the shuffle into the weights.
+        matrix = w.get_node().data.reshape(channels, outputs, 2, step)
+        matrix = matrix.transpose(3, 1, 2, 0)[:, :, ::-1, :]
+        matrix = np.ascontiguousarray(matrix.reshape(step * outputs, channels * 2))
+        zero = matrix.dtype.type(0)
+        left = ops.pad(x, [0, 0, 1], [0, 0, 0], "constant", zero)
+        right = ops.pad(x, [0, 0, 0], [0, 0, 1], "constant", zero)
+        y = ops.matmul(ops.concat([left, right], 1), ops.constant(matrix), True, True)
+        y = ops.reshape(y, np.array([1, (length + 1) * step, outputs], np.int64), False)
+        start = step // 2
+        y = ops.slice(y, np.array([start], np.int64), np.array([start + step * length], np.int64),
+                      np.array([1], np.int64), np.array([1], np.int64))
+        y = ops.transpose(y, np.array([0, 2, 1], np.int64))
+        if y.output(0).shape != node.output(0).shape:
+            raise ValueError("Unexpected upsampling length")
+        node.output(0).replace(y.output(0))
+    model.validate_nodes_and_infer_types()
+    return True
+
+
+def _openvino(core, name, path, frames, device, *, half=False, waveform_frames=None, mixed=None,
+              deep_int8=False, decoder_int8=False):
+    if decoder_int8 == 72:
+        try:
+            return _compile_ov(core, name, path, frames, device, half, waveform_frames,
+                               polyphase=True, decoder_int8=72)
+        except Exception as exc:
+            reason = type(exc).__name__
+        run, info = _openvino(core, name, path, frames, device, half=half,
+                              waveform_frames=waveform_frames, decoder_int8=True)
+        info["channelFallback"] = reason
+        return run, info
+    if decoder_int8:
+        try:
+            return _compile_ov(core, name, path, frames, device, half, waveform_frames,
+                               polyphase=True, decoder_int8=True)
+        except Exception as exc:
+            reason = type(exc).__name__
+        # Discard partially rewritten graphs. Keep polyphase and the normal
+        # waveform fallback chain on the same device and time window.
+        run, info = _openvino(core, name, path, frames, device, half=half, waveform_frames=waveform_frames)
+        info["decoderInt8Fallback"] = reason
+        return run, info
+    if deep_int8:
+        try:
+            return _compile_ov(core, name, path, frames, device, half, None, deep_int8=True)
+        except Exception as exc:
+            reason = type(exc).__name__
+        # Re-read a pristine graph after an unsupported rewrite or compiler.
+        run, info = _compile_ov(core, name, path, frames, device, half, None)
+        info["deepInt8Fallback"] = reason
+        return run, info
+    polyphase_failure = None
+    # A failed rewrite may leave a partially mutated graph. Always rebuild
+    # from the original bytes, retaining precision and the selected device.
+    if name == "rvc" and waveform_frames and _accelerator_plan(device):
+        try:
+            return _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed,
+                               polyphase=True)
+        except (RuntimeError, ValueError, TypeError, MemoryError, ImportError, KeyError) as exc:
+            polyphase_failure = type(exc).__name__
     if mixed:
         try:
-            return _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed)
+            run, info = _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed)
+            if polyphase_failure:
+                info["polyphaseFallback"] = polyphase_failure
+            return run, info
         except Exception as exc:
             reason = type(exc).__name__
         # The OpenVINO-only package need not include ORT's FP16 converter.
@@ -211,8 +397,18 @@ def _openvino(core, name, path, frames, device, *, half=False, waveform_frames=N
         info["tierFallback"] = reason
         return run, info
     if waveform_frames:
+        if (name == "rvc" and device == "CPU" and (frames, waveform_frames) in ((52 * 480, 60), (72 * 480, 80))
+                and _cpu_plan() in ("auto", "floatcontent", "floatdecoder", "polyphase", "both")):
+            try:
+                return _compile_ov(core, name, path, frames, device, half, waveform_frames, polyphase=True)
+            except (ValueError, RuntimeError, TypeError, MemoryError):
+                # Re-read the unchanged cropped model before falling back to a longer window.
+                pass
         try:
-            return _compile_ov(core, name, path, frames, device, half, waveform_frames)
+            run, info = _compile_ov(core, name, path, frames, device, half, waveform_frames)
+            if polyphase_failure:
+                info["polyphaseFallback"] = polyphase_failure
+            return run, info
         except Exception as exc:
             reason = type(exc).__name__
         # Unsupported graph or device compiler. Retain the same device and history.
@@ -222,7 +418,8 @@ def _openvino(core, name, path, frames, device, *, half=False, waveform_frames=N
     return _compile_ov(core, name, path, frames, device, half, None)
 
 
-def _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed=None, *, tile=True):
+def _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed=None, *,
+                tile=True, polyphase=False, deep_int8=False, decoder_int8=False, low_cpu=False):
     import openvino as ov
 
     is_gpu = device.startswith("GPU.")
@@ -230,15 +427,19 @@ def _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed=N
                           for c in ov_gpu.cards(core)):
         raise ValueError("OpenVINO GPU or requested precision unavailable")
 
-    crop_stages = device != "NPU" and os.environ.get("VC_HYBRID_TRIM_RESIDUALS", "1") != "0"
-    # Only the 200 ms, 48 kHz path with the full 400 ms synthesis margin
-    # has been checked. waveform_tail also proves the receptive field on
-    # the actual model. Leave mixed-precision rewrites on the original plan.
-    cuts = (20, 25, 25, 25) if crop_stages and waveform_frames == 60 and not mixed else None
+    accelerator = polyphase and (is_gpu or device == "NPU")
+    crop_stages = (device != "NPU" or accelerator) and os.environ.get("VC_HYBRID_TRIM_RESIDUALS", "1") != "0"
+    # Both windows leave the same 400 ms synthesis margin. Check the
+    # receptive field on the actual model before discarding any prefix.
+    precise = waveform_frames == 60 or (device == "CPU" and frames == 72 * 480 and waveform_frames == 80)
+    precise = (precise and not mixed) or (accelerator and waveform_frames in (60, 80))
+    cuts = (20, 25, 25, 25) if crop_stages and precise else None
 
     def cache_key():
         k = _graph_key(name, device, path, frames, mixed or ("h" if half else None))
-        return (*k, waveform_frames, tile, crop_stages, cuts) if name == "rvc" else k
+        if low_cpu:
+            k = (*k, "low-cpu")
+        return (*k, waveform_frames, tile, crop_stages, cuts, accelerator) if name == "rvc" else k
 
     key = None
     if is_gpu and os.name == "nt" and "VC_HYBRID_POLICY" in os.environ:
@@ -254,18 +455,40 @@ def _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed=N
             source, _ = cuda_binding.specialize(path, name, frames, input_shapes, False)
         source = convert(source, name, mixed)
     model, shapes, rewrites = read_model(core, name, source, frames)
+    if deep_int8:
+        deep_int8 = _quantize_deep_pitch(model, ov)
+        rewrites += deep_int8
     if is_gpu and name == "rvc":
         rewrites += ov_gpu.prepare_decoder(model, ov)
     tiled = bool(tile and (is_gpu or device == "NPU") and name == "rvc"
                  and ov_gpu.tile_phase(model, ov))
     rewrites += int(tiled)
-    cfg = {"PERFORMANCE_HINT": "LATENCY"}
+    cfg = ov_gpu.low_cpu_options(core, device) if low_cpu else {"PERFORMANCE_HINT": "LATENCY"}
     if device != "NPU":
         # For mixed graphs preserve the FP32 oscillator / pitch output path.
         cfg["INFERENCE_PRECISION_HINT"] = "f16" if half and not mixed else "f32"
     if device == "CPU":
         cfg.update(INFERENCE_NUM_THREADS=_cpu_threads(name), NUM_STREAMS=1, ENABLE_CPU_PINNING=False)
     stateless = _stateless(model)
+    if decoder_int8:
+        if not stateless or not cuts or device != "CPU" or half:
+            raise ValueError("Unsupported decoder calibration profile")
+        if __package__:
+            from . import ov_decoder
+        else:
+            import ov_decoder
+        calibration = ov_decoder.prepare(core, model, source, ov, cfg, ov_gpu.disk_cache(),
+                                         channel_tail=decoder_int8 == 72)
+        decoder_layers = 72 if decoder_int8 == 72 else 54
+        rewrites += decoder_layers
+    selected = 0
+    if accelerator and device == "NPU":
+        selected = _npu_decoder(core, model, ov)
+    if polyphase:
+        polyphase = _polyphase_decoder(model, ov)
+        if (decoder_int8 or accelerator) and not polyphase:
+            raise ValueError("Unsupported upsampling stages")
+        rewrites += 4 if polyphase else 0
     target = "GPU" if is_gpu and ov_gpu.single_alias(core) else device
     if not stateless:
         key = None
@@ -283,7 +506,7 @@ def _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed=N
         if tiled:
             # Older plugins may not support exclusive CumSum. Retry without
             # tiling before changing precision or giving up the cropped graph.
-            run, info = _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed, tile=False)
+            run, info = _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed, tile=False, polyphase=polyphase)
             info["phaseTileFallback"] = type(exc).__name__
             return run, info
         # Some GPU plugins lack a native GRUSequence kernel. Keep every
@@ -293,6 +516,12 @@ def _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed=N
             raise
         rewrites += 1
         compiled = core.compile_model(model, target, cfg)
+    if deep_int8 or decoder_int8:
+        # Do not accept expensive FP32 emulation on older CPU plugins.
+        layers = (node.get_rt_info() for node in compiled.get_runtime_model().get_ordered_ops())
+        if sum(info["layerType"].value == "Convolution" and info["runtimePrecision"].value.lower() in ("i8", "u8")
+               for info in layers) < (decoder_layers if decoder_int8 else deep_int8):
+            raise RuntimeError("OpenVINO did not lower the convolutions to INT8")
     actual = list(compiled.get_property("EXECUTION_DEVICES"))
     if target == "GPU" and actual == ["GPU"]:
         actual = [device]
@@ -306,6 +535,12 @@ def _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed=N
     return _Request(compiled), dict(device=actual[0], runtime="openvino", version=ov.get_version(),
                                     inputs=shapes, rewrites=rewrites, options=cfg, stateless=stateless,
                                     **({"diskCacheHit": disk_hit} if disk_hit is not None else {}),
+                                    **({"polyphase": True} if polyphase else {}),
+                                    **({"selectedInt8": selected} if selected else {}),
+                                    **({"preciseCuts": cuts} if cuts and isinstance(source, bytes)
+                                       and b"vc_residual_0_0_start" in source else {}),
+                                    **({"decoderInt8": decoder_layers, "decoderCalibration": calibration} if decoder_int8 else {}),
+                                    **({"deepInt8": deep_int8} if deep_int8 else {}),
                                     **({"phaseTile": 160} if tiled else {}),
                                     **({"graphPrecision": mixed} if mixed else {}),
                                     **({"waveformFrames": waveform_frames} if waveform_frames else {}))
@@ -430,6 +665,9 @@ def _available_cpus():
 
 def _cpu_threads(name):
     available = _available_cpus()
+    requested = int(os.environ.get("VC_HYBRID_CPU_THREADS") or 0)
+    if 1 <= requested <= 64:
+        return min(available, requested)
     # The decoder runs after both front ends and can use their entire
     # budget. Do not demote a six-core affinity mask to a four-thread pool.
     large = (os.cpu_count() or 1) >= 12
@@ -655,7 +893,7 @@ class Runtime:
     @property
     def short_pitch_tier(self):
         # RTX is selected after construction and can fall back during warmup.
-        if self._pitch_tier == "E" and (self.rtx_model is None or self.paths["vec"].name != "content_vec_500.onnx"):
+        if self._pitch_tier == "E" and (self.rtx_model is None or self.paths["vec"].name not in ("content_vec_500.onnx", "hubert_base.pt")):
             return None
         return self._pitch_tier
 
@@ -768,6 +1006,58 @@ class Runtime:
             return rtx.query_level(preset, self.paths[name], frames, self.decoder_frames, self._waveform)
         return self.transforms.get(name) if name in ("rvc", "f0") else None
 
+    def _ring_width(self, name, path, frames):
+        if (name != "vec" or self.tier not in ("e", "d", "f", "g")
+                or self.route != ("CPU", "CPU", "CPU") or set(self.devices.values()) != {"CPU"}
+                or (frames not in (3080 * 48, 10080 * 48) and not (self.tier == "g" and frames == 3280 * 48))
+                or path.name != "hubert_base.pt"
+                or os.environ.get("VC_HYBRID_OV_HISTORY") != "1"):
+            return None
+        return {"e": "layer", "d": 64, "f": 64, "g": 32}[self.tier]
+
+    def _compact_content(self, name, path, frames):
+        eligible = ((self.tier == "g" and frames in (3080 * 48, 3280 * 48))
+                    or (self.tier == "f" and frames == 3080 * 48))
+        return (name == "vec" and eligible and self.route == ("CPU", "CPU", "CPU") and set(self.devices.values()) == {"CPU"}
+                and path.name == "hubert_base.pt" and _cpu_plan() == "auto")
+
+    def begin_block(self, state):
+        stage = self._sessions.get("vec")
+        if self._stages.get("vec", {}).get("historyRing"):
+            stage.request.begin(state)
+
+    def _deep_pitch(self, name, path, frames):
+        # Restrict the longer pitch graph to the 400 ms synthesis plan.
+        window = frames == 24 * 480 or (frames == 56 * 480 and self._waveform == 80
+                                     and self.decoder_frames == 72 * 480)
+        return (name == "f0" and window and self.tier == "g"
+                and self.route == ("CPU", "CPU", "CPU") and tuple(self.devices.values()) == self.route
+                and path.suffix.lower() == ".pt" and _cpu_plan() in ("auto", "floatcontent", "floatdecoder"))
+
+    def _mobile_plan(self, name, path, frames):
+        if (os.environ.get("VC_HYBRID_OV_IGPU") != "1" or self.tier not in ("d", "f", "g")
+                or len(set(self.route)) != 1 or not self.route[0].startswith("GPU.")
+                or set(self.ov_half) != set(OUTPUTS) or not _accelerator_plan(self.route[0])
+                or os.environ.get("VC_HYBRID_TRIM_RESIDUALS", "1") == "0"):
+            return None
+        if name == "vec" and path.name == "hubert_base.pt" and os.environ.get("VC_HYBRID_OV_HISTORY") != "0":
+            if frames == 3080 * 48 or (frames == 3280 * 48 and self.tier == "g"):
+                return {"g": 32, "f": 48, "d": 64}[self.tier]
+        if name == "f0" and frames == 11520 and path.name == "rmvpe.pt":
+            return "deep"
+        if name == "f0" and frames in (11520, 26880) and path.name == "rmvpe.pt":
+            return "quiet"
+        if (name == "rvc" and self._waveform in (60, 80)
+                and os.environ.get("VC_HYBRID_POLICY", "111")[-1:] in ("1", "3")):
+            return "packed" if self.tier in ("d", "f") and self._waveform == 60 else "phase"
+        return None
+
+    def _decoder_int8(self, name, frames):
+        return (name == "rvc" and self.tier == "g"
+                and (frames, self._waveform) in ((52 * 480, 60), (72 * 480, 80))
+                and self.route == ("CPU", "CPU", "CPU") and tuple(self.devices.values()) == self.route
+                and _cpu_plan() in ("auto", "floatcontent") and os.environ.get("VC_HYBRID_TRIM_RESIDUALS", "1") != "0")
+
     def _key(self, name, path, frames, *, rtx_source=None):
         if self.rtx_model is not None and (name != "rvc" or path == self.paths["rvc"] or rtx_source is not None):
             if __package__:
@@ -784,6 +1074,25 @@ class Runtime:
         precision = self._precision(name)
         key = _graph_key(name, self.devices[name], path, frames, precision, self.device_ids.get(name),
                          ultra=self.ultra)
+        if key and self.devices[name] == "CPU":
+            if name == "vec" and _cpu_plan() in ("tiles", "both"):
+                key = (*key, "tiles")
+            if name == "rvc" and _cpu_plan() in ("auto", "floatcontent", "floatdecoder", "polyphase", "both"):
+                key = (*key, "polyphase")
+        if key and name == "rvc" and _accelerator_plan(self.devices[name]):
+            key = (*key, "accelerator-polyphase")
+        mobile = self._mobile_plan(name, path, frames)
+        if key and mobile:
+            key = (*key, "igpu", mobile)
+        if key and self._decoder_int8(name, frames):
+            key = (*key, "decoder-int8", _channel_plan())
+        if key and self._deep_pitch(name, path, frames):
+            key = (*key, "deep-int8")
+        width = self._ring_width(name, path, frames)
+        if key and self._compact_content(name, path, frames):
+            key = (*key, "content-int8", self.tier)
+        if width:
+            return (*key, "ov-history", width)
         if self.torch_cuda:
             batch = name == "f0" and os.environ.get("VC_HYBRID_PITCH_BATCH") == "1"
             return (*key, "pytorch", self._torch_strict(name), frames, self._waveform if name == "rvc" else None,
@@ -902,8 +1211,48 @@ class Runtime:
                 target["ultra"] = True
             if self._waveform and name == "rvc":
                 target["waveform_frames"] = self._waveform
+            width = self._ring_width(name, path, frames) if device == "CPU" else None
+            compact = device == "CPU" and self._compact_content(name, path, frames)
+            mobile = self._mobile_plan(name, path, frames)
+            mobile_error = None
+            prepared = None
+            if (mobile and key and not hit and device == self.devices[name]
+                    and ov_gpu.integrated(core, device)):
+                try:
+                    if mobile == "quiet":
+                        prepared = _compile_ov(core, name, graph_path(name, path), frames, device,
+                                               True, None, self.ov_mixed.get(name), low_cpu=True)
+                        prepared[1]["integrated"] = True
+                    else:
+                        program, info = ov_gpu.mobile_stage(sys.modules[__name__], core, name, path,
+                                                            frames, device, self._waveform, mobile, key)
+                        prepared = _Request(program), info
+                except (ValueError, RuntimeError, TypeError, MemoryError, KeyError, ImportError,
+                        OSError, AttributeError) as exc:
+                    mobile_error = type(exc).__name__
+            if (not hit and prepared is None and not width and not compact and name != "rvc"
+                    and path.suffix.lower() == ".pt" and not self.torch_cuda
+                    and not (device == "ROCm" and rocm.use_hip())):
+                preparation.step("convert")
+                path = graph_path(name, path)
+                preparation.step("stage", name)
             if hit:
                 run, info = cached.bind(name, frames)
+            elif prepared is not None:
+                run, info = prepared
+            elif compact or width:
+                try:
+                    if __package__:
+                        from . import ov_history
+                    else:
+                        import ov_history
+                    program, info = ov_history.compile_program(
+                        core, path, frames, width, _cpu_threads(name), compact=compact, tier=self.tier,
+                        tiled=_cpu_plan() in ("tiles", "both") and width == 32 and frames == 3080 * 48)
+                    run = _Request(program)
+                except (ValueError, RuntimeError, OSError, MemoryError, ImportError, TypeError, KeyError) as exc:
+                    run, info = _openvino(core, name, graph_path(name, path), frames, device)
+                    info["historyFallback" if width else "contentFallback"] = type(exc).__name__
             elif self.rtx_model is not None:
                 if __package__:
                     from . import rtx
@@ -959,6 +1308,10 @@ class Runtime:
                 if hip_key and info["runtime"] == "pytorch":
                     self._hip_weights[hip_key] = run.voice if name == "rvc" else run.front
             elif device in ov_devices:
+                if self._decoder_int8(name, frames):
+                    target["decoder_int8"] = 72 if _channel_plan() else True
+                if self._deep_pitch(name, self.paths[name], frames):
+                    target["deep_int8"] = True
                 if name in self.ov_mixed and device.startswith("GPU."):
                     target["mixed"] = self.ov_mixed[name]
                 run, info = _openvino(core, name, path, frames, device, **target,
@@ -990,6 +1343,8 @@ class Runtime:
             # The client validates the public route (including E/D's 'a'
             # pitch stage). PyTorch reports the internal convolution plan
             # separately in graphPrecision, also used for graph isolation.
+            if mobile_error:
+                info["integratedFallback"] = mobile_error
             info["precision"] = "h" if name in self.ov_half else self.transforms.get(name) or "a"
             if device == "CUDA":
                 info["deviceId"] = ordinal
@@ -1013,7 +1368,8 @@ class Runtime:
         # G already limits the latent window to block + 400 ms. Its local
         # convolutions can still skip the discarded prefix on OpenVINO.
         total = decoder_frames // 480 + 8
-        ov_decoder = self.devices["rvc"] == "CPU" or self.devices["rvc"].startswith("GPU.")
+        device = self.devices["rvc"]
+        ov_decoder = device == "CPU" or device.startswith("GPU.") or _accelerator_plan(device)
         # If the requested context itself is shorter than the margin,
         # decoder_frames == frames and none of its prefix may be discarded.
         residual_only = (self.tier == "g" and ov_decoder and decoder_frames < frames
@@ -1074,6 +1430,10 @@ class Runtime:
         if "CPU" in devices and len(devices) == 2:
             return True
         if devices != {"CPU"}:
+            return False
+        # An explicit budget is shared by the two front ends. Run them in
+        # sequence so each can use the selected pool without oversubscription.
+        if int(os.environ.get("VC_HYBRID_CPU_THREADS") or 0) > 0:
             return False
         count = _available_cpus()
         return (count >= 6 and (os.cpu_count() or 1) >= 12) or (count >= 8 and all(
@@ -1179,7 +1539,12 @@ class Runtime:
         stage = self._sessions[name]
         if name == "rvc" and self._parallel_lanes():
             stage = stage.parallel_decoder()
-        return self._checked_output(name, stage(feed))
+        result = stage(feed)
+        if name == "vec" and self._stages[name].get("historyRing") and stage.request.disabled:
+            self._stages[name].update(historyRing=False, historyFallback="update")
+            if "residentHistory" in self._stages[name]:
+                self._stages[name]["residentHistory"] = False
+        return self._checked_output(name, result)
 
     def _parallel_lanes(self):
         if self.rtx_model is None:

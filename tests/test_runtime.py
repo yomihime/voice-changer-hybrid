@@ -110,6 +110,9 @@ class SessionTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(Path, "is_file", return_value=True))
         self.enterContext(patch.object(runtime, "_graph_key", return_value=None))
+        # Session fixtures supply legacy ONNX paths, never checkpoint bytes.
+        self.enterContext(patch.object(runtime, "front_path", side_effect=lambda root, stage:
+                                     Path(root) / ("rmvpe.onnx" if stage == "f0" else "content_vec_500.onnx")))
         self.ov = Mock()
         self.ov.Core.return_value.available_devices = ["CPU"]
         self.enterContext(fake_module("openvino", self.ov))

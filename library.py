@@ -41,6 +41,8 @@ def _inspect_pth(source):
 
 def checkpoint_exporter():
     python = os.environ.get("VC_HYBRID_EXPORT_PYTHON")
+    if os.environ.get("VC_HYBRID_VARIANT") == "rtx-only":
+        python = sys.executable
     if not python and os.environ.get("VC_HYBRID_VARIANT", "").startswith("torch-"):
         python = sys.executable
     if not python and os.environ.get("VC_HYBRID_ROCM") == "1":
@@ -151,7 +153,8 @@ class Library(ModelLibrary):
         if not model.isONNX:
             return asdict(model)
         kind = EnumInferenceTypes.pyTorchRVCv2 if model.f0 else EnumInferenceTypes.pyTorchRVCv2Nono
-        return {**asdict(model), "hybridFile": model.modelFile, "modelFile": source.name,
+        grid = {"hybridGrid": 1} if os.environ.get("VC_HYBRID_VARIANT") == "rtx-only" and model.samplingRate != 48000 else {}
+        return {**asdict(model), **grid, "hybridFile": model.modelFile, "modelFile": source.name,
                 "isONNX": False, "modelType": kind.value,
                 "precision": "auto", "version": "v2"}
 
@@ -160,7 +163,7 @@ class Library(ModelLibrary):
                 and os.environ.get("VC_HYBRID_VARIANT", "").startswith("torch-")):
             return ModelLibrary.inspect(files, family, _inspect_pth(files["model"]))
         if ("model" in files and files["model"].suffix.lower() == ".pth"
-                and os.environ.get("VC_HYBRID_EXPORT_PYTHON")):
+                and os.environ.get("VC_HYBRID_VARIANT") != "rtx-only" and os.environ.get("VC_HYBRID_EXPORT_PYTHON")):
             return ModelLibrary.inspect(files, family, inspect_external(files["model"]))
         # Only Hybrid can supply the rolling latent, excitation and phase ports.
         # Keep the same graph validation and the normal icon/index checks.
@@ -198,6 +201,8 @@ class Library(ModelLibrary):
                 raise LibraryError("invalid_onnx") from exc
         slot = ModelLibrary.inspect(files, family, model)
         if slot:
+            if os.environ.get("VC_HYBRID_VARIANT") == "rtx-only":
+                require(slot.f0 and slot.samplingRate in (32000, 40000, 48000), "hybrid_incompatible")
             require(slot.isONNX and slot.samplingRate in (32000, 40000, 48000) and slot.embChannels == 768
                     and slot.embOutputLayer == 12 and not slot.useFinalProj
                     and slot.version in ("v2.1", "v2.2"), "hybrid_incompatible")

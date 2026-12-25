@@ -4,15 +4,21 @@
 
 **Hybrid 是 [Voice Changer](https://github.com/yomihime/voice-changer) 的默认推理引擎。** 由 [如月怜 (yomihime)](https://github.com/yomihime) 开发和维护。使用 RVC v2 时，可以在五档预设里选择适合自己的音质和负载。Beatrice V2 rc.0 通过 ONNX 推理。
 
-**Hybrid 1.19.0** 推荐搭配 [Desktop 1.0.0](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0) 使用。请到 Server「组件」选择 Hybrid、**TensorRT-RTX** 和 **PyTorch CUDA**。RTX 加速适用于兼容的 Ampere 及更新架构。RTX 20 系等显卡请选兼容的 PyTorch CUDA。
+此源码版需要支持 Hybrid 1.20 的 Server。已发布的 Desktop 1.0.0 请继续使用 Hybrid 1.19。
 
-在 Client 选「自动」搭配超级质量 A、质量 E、均衡 D、性能 F 或超级性能 G，优先使用 TensorRT-RTX。适用于 48 kHz、带 F0 的标准 RVC v2 PTH。请使用默认嵌入器，开启 CUDA Graph，关闭音高微批。A 档的额外推理时间最长可设为 10 秒。
+从 Hybrid 1.20 起，兼容 RTX 搭配标准 32/40/48 kHz、带 F0 的 RVC v2 PTH，单选 **TensorRT-RTX** 就能使用全部五档。想随时切换到 PyTorch CUDA，可以同时勾选两项。RTX 20 系等旧卡请选择兼容的 PyTorch CUDA。
 
-首次运行会保留原始 PTH，转换和编译后复用本机缓存。准备失败时会回到 PyTorch CUDA。也可以手选 PyTorch CUDA，直接读取原始 PTH。
+两项都装时，48 kHz、带 F0 的标准 RVC v2 PTH 使用默认嵌入器、开启 CUDA Graph 且关闭音高微批，才会在「自动」下优先使用 TensorRT-RTX。
+
+在**推理设置 → 运行时**选择「自动」「TensorRT-RTX」或「PyTorch CUDA」。不确定时用「自动」就好。手动选定后，如果条件不满足，会提示你重新选择。
+
+从 Hybrid 1.20 起使用 `hubert_base.pt` 和 `rmvpe.pt`。Server 已有相同权重就不用重复下载。PyTorch 直接读取，TensorRT-RTX 在内存中转换，OpenVINO 和 ONNX Runtime 首次使用时只生成并缓存所需的图。使用标准 PTH 时可以不装 ONNX Runtime 和 OpenVINO。
 
 Hybrid 的 RVC 优化了显存使用，也减轻了 CPU 和 Intel 核显的计算负担。长时间静音时会暂停部分计算，保留重新开口需要的声音历史。
 
 想开着游戏试试新音色？分块先选 200 ms，声音连贯再试试 160 ms 和 120 ms。
+
+「自动」负责选择运行时。音质档位由你决定，游戏负载升高时也不会自动降档。
 
 <a id="presets"></a>
 
@@ -41,7 +47,7 @@ Hybrid 的 RVC 优化了显存使用，也减轻了 CPU 和 Intel 核显的计�
 | Beatrice V2 rc.0 ZIP | 推荐 **OpenVINO CPU**。用独占模式，原始 ZIP 直接导入，不用解压。 |
 
 1. 打开[桌面版](https://github.com/yomihime/voice-changer/releases)里的 `Start.bat`，让两端一起启动。
-2. 在 Server 的「组件」里选择 Hybrid 和要用的运行时，确认后开始下载。RVC 还需要 ContentVec 500 和 RMVPE 权重。
+2. 在 Server 的「组件」里选择 Hybrid 和运行时，按引擎版本准备 RVC 所需的两份权重。
 3. 启动服务，在 Client 导入有权使用的音色。用 RVC 的话，先听听「自动」搭配「质量」的效果吧。
 
 有断音时试试「均衡」，想再轻一点就换「性能」。兼容的 RVC 配置最多支持 5 路共享模型，每个人都能自己调音高、清缓冲。
@@ -64,5 +70,6 @@ Windows 下在 Hybrid 独立环境手动安装 [AMD 版 PyTorch](https://rocm.do
 
 [使用指南](https://github.com/yomihime/voice-changer/blob/master/docs/README.zh-CN.md) · [声音的去向](https://github.com/yomihime/voice-changer/blob/master/docs/architecture.zh-CN.md)
 
+[权重来源与使用条款](WEIGHTS.md)
 
 Hybrid 代码使用 [MIT 许可证](LICENSE)。音色模型、预训练权重和运行环境各有使用条款。Beatrice 使用 ONNX 推理，不附带官方 DLL。

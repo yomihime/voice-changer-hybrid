@@ -13,9 +13,9 @@ import sys
 import time
 
 if __package__:
-    from .runtime import OUTPUTS, model_paths, read_model, tier_shape, _tail_graph, ov_gpu
+    from .runtime import _npu_decoder, _polyphase_decoder, OUTPUTS, model_paths, graph_path, read_model, tier_shape, _tail_graph, ov_gpu
 else:
-    from runtime import OUTPUTS, model_paths, read_model, tier_shape, _tail_graph, ov_gpu
+    from runtime import _npu_decoder, _polyphase_decoder, OUTPUTS, model_paths, graph_path, read_model, tier_shape, _tail_graph, ov_gpu
 
 
 def main():
@@ -26,9 +26,13 @@ def main():
     parser.add_argument("--platform", required=True, choices=("4000", "5010", "6010"))
     parser.add_argument("--stage", choices=OUTPUTS.keys(), required=True)
     parser.add_argument("--tier", choices=list("aedfg"), help="Use live stage lengths and waveform cropping")
+    parser.add_argument("--experimental-decoder", action="store_true",
+                        help="Validate polyphase RVC and layer selection on the offline compiler")
     parser.add_argument("--verbose", action="store_true", help="Include OpenVINO compiler logs")
     args = parser.parse_args()
 
+    if args.experimental_decoder and (not args.tier or args.stage != "rvc"):
+        parser.error("--experimental-decoder requires --stage rvc and --tier")
     config = {"NPU_PLATFORM": args.platform, "NPU_COMPILER_TYPE": "PLUGIN"}
     if args.verbose:
         config["LOG_LEVEL"] = "LOG_INFO"
@@ -39,16 +43,25 @@ def main():
 
         core = ov.Core()
         result.update(openvino=ov.get_version(), devices=core.available_devices)
-        path = model_paths(args.model, args.pretrain)[args.stage]
+        path = graph_path(args.stage, model_paths(args.model, args.pretrain)[args.stage])
         with path.open("rb") as file:
             result["onnx_sha256"] = hashlib.file_digest(file, "sha256").hexdigest()
         frames, tail = tier_shape(args.stage, args.frames, args.tier) if args.tier else (args.frames, None)
+        if args.experimental_decoder and tail is None:
+            tail = frames // 480 + 8
         if args.tier:
             result.update(tier=args.tier, graphFrames=frames, waveformFrames=tail)
-        source = _tail_graph(path, frames, tail) if tail else path
+        cuts = (20, 25, 25, 25) if args.experimental_decoder and tail in (60, 80) else None
+        source = _tail_graph(path, frames, tail, crop_stages=args.experimental_decoder,
+                             precise_cuts=cuts) if tail else path
         model, inputs, rewrites = read_model(core, args.stage, source, frames)
         if args.stage == "rvc":
             rewrites += ov_gpu.tile_phase(model, ov)
+        if args.experimental_decoder:
+            result.update(selectedInt8=_npu_decoder(core, model, ov), polyphase=_polyphase_decoder(model, ov))
+            if not result["polyphase"]:
+                raise ValueError("Unsupported NPU polyphase decoder")
+            rewrites += result["selectedInt8"] + 4
         result.update(inputs=inputs, output=list(model.output().shape), rewrites=rewrites, step="compile")
         start = time.perf_counter()
         compiled = core.compile_model(model, "NPU", config)

@@ -11,6 +11,12 @@ import threading
 import time
 from uuid import uuid4
 
+# The Host starts this file by absolute path. Resolve the standalone modules
+# from this same trusted package, never from the model directory.
+if not __package__ and os.environ.get("VC_HYBRID_VARIANT") == "rtx-only":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    __package__ = "hybrid"
+
 if __package__:
     from . import rocm
     from .policy import parse_mix, rtx_cache_value
@@ -95,8 +101,9 @@ class Runtime:
             "audioEpoch": True, "hybridContext": True, "hybridMultiBlockFade": True,
             "hybridWindow": self.policy.enabled and not self.shared,
             "hybridPredict": self.policy.enabled and self.root_runtime is self
-                             and self.policy.torch_cuda and os.environ.get("VC_HYBRID_PITCH_BATCH") != "1"
-                             and os.environ.get("VC_HYBRID_VARIANT", "").startswith("torch-rtx-")
+                             and (self.policy.native_rtx or (self.policy.torch_cuda
+                                  and os.environ.get("VC_HYBRID_PITCH_BATCH") != "1"
+                                  and os.environ.get("VC_HYBRID_VARIANT", "").startswith("torch-rtx-")))
                              and os.environ.get("VC_HYBRID_RTX_VRAM") != "off"
                              and os.environ.get("VC_HYBRID_PREDICT", "1") != "0",
             "hybridLongContext": True, "hybridWideWindows": True, "hybridRvcV2": True, "hybridPthImport": pth,
@@ -114,7 +121,7 @@ class Runtime:
         self.embedders = {key: Path(pretrain) / name for key, name in EMBEDDERS.items()
                           if (Path(pretrain) / name).is_file() and not (Path(pretrain) / name).is_symlink()}
         self.profile = self.policy.initial if self.root_runtime is self else profile
-        if self.policy.torch_only:
+        if self.policy.torch_only or self.policy.native_rtx:
             self.embedders = {}
         self.rvc_profile = self.profile
         self.auto_quality = (self.root_runtime is self and self.policy.enabled and self.profile == "cuda-all"
@@ -151,7 +158,11 @@ class Runtime:
                                        overlap=shared_from.options.overlap)
                 slot = self.slots[self.slot]
                 key = slot.metadata.get("override_embedder")
-                path = self.embedders.get(key, Path(self.pretrain) / "content_vec_500.onnx")
+                if __package__:
+                    from .runtime import front_path
+                else:
+                    from runtime import front_path
+                path = self.embedders.get(key, front_path(self.pretrain, "vec"))
                 parent_key = getattr(shared_from.engine, "embedder_key", None)
                 alternate = {"vec": path} if key != parent_key else {}
                 if (getattr(getattr(shared_from.engine, "runtime", None), "rtx_model", None) is not None
@@ -179,7 +190,7 @@ class Runtime:
                 # An ONNX-only voice cannot use a torch-only CUDA device.
                 if (self.auto_quality and not voice.beatrice and not self.policy.ort_cuda
                         and "torch" not in self.runtime_choices(voice) and "cpu" in self.policy.profiles):
-                    self.profile = self.rvc_profile = "cpu"
+                    self.profile = self.rvc_profile = self.policy.cpu_default("cpu")
                     self.auto_quality = False
                 self.select(number)
             except Exception as exc:
@@ -193,9 +204,13 @@ class Runtime:
         return getattr(self.engine, "beatrice", False) is True
 
     def runtime_choices(self, slot):
-        return [r for r in self.policy.runtimes if (
-            slot.checkpoint is not None and not self._key_for(slot) if r == "torch"
-            else not slot.needs_export or self.export_available)]
+        direct = slot.checkpoint is not None and not self._key_for(slot)
+        graph = not slot.needs_export or self.export_available
+        rates = (32000, 40000, 48000) if self.policy.native_rtx else (48000,)
+        rtx = (graph and (direct or self.policy.native_rtx) and not self._key_for(slot)
+               and slot.metadata.get("f0") and slot.metadata.get("samplingRate") in rates)
+        choices = {"torch": direct, "rtx": rtx}
+        return [r for r in self.policy.runtimes if choices.get(r, graph)]
 
     def allows_profile(self, name):
         return name in self.beatrice_profiles if self.beatrice else self.policy.permits(self, name)
@@ -227,6 +242,12 @@ class Runtime:
             raise
         return child
 
+    def clear_warmed(self):
+        if self.effective == "rtx":
+            for engine in self.warmed.values():
+                _close(engine)
+        self.warmed.clear()
+
     def clear_routes(self):
         for route in self.routes.values():
             route.close()
@@ -246,7 +267,7 @@ class Runtime:
 
     def refresh_catalog(self):
         self.clear_routes()
-        self.warmed.clear()
+        self.clear_warmed()
         self.prepare_needed = True
         if __package__:
             from . import library
@@ -259,6 +280,8 @@ class Runtime:
             self.slots = {k: v for k, v in self.slots.items() if not v.beatrice}
         if self.policy.torch_only:
             self.slots = {k: v for k, v in self.slots.items() if v.checkpoint is not None}
+        if self.policy.native_rtx:
+            self.slots = {k: v for k, v in self.slots.items() if "rtx" in self.runtime_choices(v)}
         self.unavailable = self.catalog.unavailable(self.root, self.occupied, self.slots)
 
     @property
@@ -271,6 +294,9 @@ class Runtime:
             if self._timer:
                 self._timer.cancel()
                 self._timer = None
+        if saved and self.policy.native_rtx:
+            _close(saved[3])
+            return None
         if saved and saved[:2] == (number, chunk) and time.monotonic() < saved[2]:
             return saved[3]
         return None
@@ -284,6 +310,8 @@ class Runtime:
                 self._standby = None
                 self._timer.cancel()
                 self._timer = None
+                if self.policy.native_rtx:
+                    _close(saved[3])
 
     def _remember(self, graph, *, chunk=None, headroom=None):
         if graph is None:
@@ -298,6 +326,9 @@ class Runtime:
                             return
                         saved, self._standby, self._timer = self._standby, None, None
                     # Drop private pools before returning allocator pages to the driver.
+                    if self.policy.native_rtx:
+                        _close(saved[3])
+                        return
                     del saved
                     try:
                         import torch
@@ -311,6 +342,8 @@ class Runtime:
         if headroom:
             mode = os.environ.get("VC_HYBRID_RTX_VRAM")
             if mode == "off":
+                if self.policy.native_rtx:
+                    _close(graph)
                 return
             seconds = rtx_cache_value("VRAM_SECONDS", 5, 3600, 30)
             deadline = float("inf") if mode == "keep" else time.monotonic() + seconds
@@ -322,6 +355,8 @@ class Runtime:
         with self._cache_lock:
             if self._timer:
                 self._timer.cancel()
+            if self._standby and self.policy.native_rtx:
+                _close(self._standby[3])
             self._standby = self.slot, chunk or self.chunk, deadline, graph
             self._timer = timer
         try:
@@ -358,7 +393,7 @@ class Runtime:
         previous = self.engine
         self.clear_routes()
         self._take_standby()
-        self.warmed.clear()
+        self.clear_warmed()
         if not self.beatrice:
             self.rvc_chunk = self.chunk
             # Beatrice has its own profile. A later bare RVC slot request must
@@ -408,7 +443,7 @@ class Runtime:
         key = change[0] if change else self._key_for(slot)
         selected = self.policy.compatible(slot, profile or self.profile, preference, embedder=key)
         direct = selected == "torch" or bool(route and route[0][2] == "ROCm" and rocm.use_hip() and slot.checkpoint)
-        if preview and (selected != "torch" or slot.needs_export or key or not self.capabilities["hybridPredict"]):
+        if preview and (selected not in ("torch", "rtx") or slot.needs_export or key or not self.capabilities["hybridPredict"]):
             return False
         if slot.needs_export and not direct:
             preparation.step("convert")
@@ -443,11 +478,35 @@ class Runtime:
         if uses_precision(profile or self.profile) and not supported:
             raise ValueError("Unsupported decoder for the selected precision")
         model = slot.checkpoint if direct else slot.model
-        candidate = self.engine_type(model=model, pretrain=self.pretrain,
-                                     profile=profile or self.profile, index=slot.index)
+        if selected == "rtx":
+            from . import rtx_native
+            from .policy import gpu_ids, rtx_preset
+            target = profile or self.profile
+            ordinal = gpu_ids(target)[0]
+            root = self.root_runtime
+            parent = next((source.engine for source in (self, root, *root.routes.values())
+                           if source.engine and not source.error and source.engine.can_share
+                           and source.engine.runtime.ordinal == ordinal), None)
+            if preview and (not parent or not parent.runtime.pool.device.headroom(reserve=True)):
+                return False
+            # A standby lease pins only matching GPU stages, never a timeline.
+            # Drop stale profiles before admission to avoid allocating three graphs.
+            with self._cache_lock:
+                spare = self._standby
+            if spare and (spare[:2] != (number, chunk or self.chunk)
+                          or spare[3].report_profile != target or not parent
+                          or spare[3].pool is not parent.runtime.pool
+                          or not parent.runtime.pool.device.headroom()):
+                self._take_standby()
+            candidate = rtx_native.create(model, self.pretrain, rtx_preset(target), index=slot.index,
+                                          ordinal=ordinal, share_with=parent)
+            candidate.runtime.report_profile = target
+        else:
+            candidate = self.engine_type(model=model, pretrain=self.pretrain,
+                                         profile=profile or self.profile, index=slot.index)
         try:
             candidate.embedder_key = key
-            if preview:
+            if preview and selected != "rtx":
                 if __package__:
                     from . import rtx
                 else:
@@ -458,14 +517,14 @@ class Runtime:
                     return False
             if key:
                 candidate.runtime.paths["vec"] = self.embedders[key]
-            if self.policy.enabled:
+            if self.policy.enabled and selected != "rtx":
                 root = self.root_runtime
                 for source in (root, *root.routes.values()):
                     if source is not self and source.engine and not source.error:
                         candidate.reuse_from(source.engine, None)
-            if reusable:
+            if reusable and selected != "rtx":
                 candidate.reuse_from(previous, self._take_standby(number, chunk or self.chunk))
-            else:
+            elif selected != "rtx":
                 self._take_standby()
             accelerated = False
             if selected == "torch" and os.environ.get("VC_HYBRID_VARIANT", "").startswith("torch-rtx-"):
@@ -482,14 +541,16 @@ class Runtime:
                         candidate.warmup((chunk or self.chunk) * 128, options)
                         accelerated = True
                 except Exception as exc:
-                    if preview:
+                    if preview or preference == "rtx":
                         raise
                     # Only preparation can retry. Never replay a live audio packet.
                     print("TensorRT-RTX unavailable, using PyTorch CUDA:", type(exc).__name__, file=sys.stderr)
                     candidate.runtime.close()
                     candidate.runtime.rtx_model = None
                     candidate._frames = None
-            if preview and not accelerated:
+            if preference == "rtx" and selected != "rtx" and not accelerated:
+                raise ValueError("TensorRT-RTX unavailable for this GPU, model or profile")
+            if preview and selected != "rtx" and not accelerated:
                 _close(candidate)
                 return False
             if not accelerated:
@@ -505,6 +566,22 @@ class Runtime:
         except Exception:
             _close(candidate)
             raise
+        if selected == "rtx":
+            self._take_standby()
+            device = candidate.runtime.pool.device
+            try:
+                if (self is self.root_runtime and os.environ.get("VC_HYBRID_RTX_VRAM") != "off"
+                        and device.headroom() and (preview or (reusable and previous.can_share
+                        and previous.runtime.pool is candidate.runtime.pool and number == self.slot
+                        and (candidate.runtime.report_profile != previous.runtime.report_profile
+                             or candidate._frames != previous._frames)))):
+                    self._remember((candidate if preview else previous).runtime.fork(),
+                                   chunk=chunk if preview else self.chunk, headroom=device.headroom)
+            finally:
+                if preview:
+                    _close(candidate)
+            if preview:
+                return self._standby is not None
         if preview:
             try:
                 graphs = candidate.runtime.standby_graphs()
@@ -517,13 +594,13 @@ class Runtime:
                 and self is self.root_runtime and getattr(getattr(candidate, "runtime", None), "rtx_model", None)):
             # Keep one previous RTX preset briefly, never its audio history.
             self._remember(previous.runtime.standby_graphs(), headroom=previous.runtime.standby_allowed)
-        elif (reusable and not self.parallel and not profile and (number != self.slot or chunk)
+        elif (selected != "rtx" and reusable and not self.parallel and not profile and (number != self.slot or chunk)
               and not getattr(getattr(previous, "runtime", None), "rtx_model", None)):
             self._remember(previous.decoder())
         self.clear_routes()
         if profile:
             self.profile = self.rvc_profile = profile
-        self.warmed.clear()
+        self.clear_warmed()
         self.prepare_needed = True
         self.engine, self.options, self.slot = candidate, options, number
         self.preference, self.effective = preference, selected
@@ -791,7 +868,9 @@ class Runtime:
         }
         inference = describe_beatrice(self) if self.beatrice else self.policy.describe(self.root_runtime, capacity)
         if inference and not self.beatrice and self.policy.enabled:
-            inference.update(runtime=self.effective, runtimePreference=self.preference, autoQuality=self.auto_quality)
+            reported = "rtx" if self.preference == "rtx" and getattr(
+                getattr(self.engine, "runtime", None), "rtx_model", None) is not None else self.effective
+            inference.update(runtime=reported, runtimePreference=self.preference, autoQuality=self.auto_quality)
         self.info = {
             "status": "OK", "clientCapabilities": self.capabilities, "occupiedModelSlots": self.occupied,
             "unavailableModelSlots": self.unavailable,
@@ -818,7 +897,7 @@ class Runtime:
 
     def close(self):
         self.clear_routes()
-        self.warmed.clear()
+        self.clear_warmed()
         self._take_standby()
         if self.rollback:
             _close(self.rollback[0])
@@ -837,6 +916,25 @@ def configure_cuda_workspace():
         os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":1024:1")
 
 
+def apply_cpu_affinity():
+    """Limit only this worker, before creating any inference thread pools."""
+    raw = os.environ.get("VC_HYBRID_CPU_MASK")
+    if not raw or sys.platform != "win32":
+        return
+    import ctypes as ct
+    api = ct.WinDLL("kernel32", use_last_error=True)
+    proc = ct.c_void_p(-1)
+    current, system = ct.c_size_t(), ct.c_size_t()
+    if api.GetActiveProcessorGroupCount() != 1 or not api.GetProcessAffinityMask(
+            proc, ct.byref(current), ct.byref(system)):
+        raise RuntimeError("CPU topology changed. Select automatic CPU settings.")
+    mask = int(raw)
+    if mask <= 0 or mask & ~current.value:
+        raise ValueError("CPU selection unavailable in this worker")
+    if not api.SetProcessAffinityMask(proc, ct.c_size_t(mask)):
+        raise ct.WinError(ct.get_last_error())
+
+
 def main():
     # Only the negotiated IPC producer may write to the original pipe.
     reply = os.fdopen(os.dup(1), "w", encoding="ascii")
@@ -846,6 +944,7 @@ def main():
         raise SystemExit("Unsupported Host IPC")
     if sys.platform == "win32":
         join_job(config["job"])
+        apply_cpu_affinity()
     if config.get("preparation_v1") is True:
         def report(phase, stage="", done=0, total=0):
             try:
@@ -859,15 +958,19 @@ def main():
 
     import uvicorn
     from functools import partial
-    from engine import Engine, Options
-    from transport import Transport
+    if __package__:
+        from .engine import Engine, Options
+        from .transport import Transport
+    else:
+        from engine import Engine, Options
+        from transport import Transport
 
     if os.environ.get("VC_CHECK_RVC_IMPORTS") == "1":
         # Probe the managed installation on an empty data directory. Import
         # native extensions without constructing a model or opening a device.
         from importlib import import_module
         required = RUNTIMES[os.environ.get("VC_HYBRID_VARIANT", "cuda")]
-        for name in ("runtime", *required, "faiss", "PIL.Image", "voice_changer.RVC.onnx_tools",
+        for name in ("hybrid.rtx_native" if __package__ else "runtime", *required, "faiss", "PIL.Image", "voice_changer.RVC.onnx_tools",
                      "voice_changer.RVC.int8_graph"):
             import_module(name)
 

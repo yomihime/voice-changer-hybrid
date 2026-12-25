@@ -1,4 +1,4 @@
-"""TensorRT-RTX acceleration for all five automatic CUDA presets on Windows."""
+"""TensorRT-RTX acceleration for all five CUDA presets on Windows."""
 from hashlib import sha256
 from collections import OrderedDict
 from pathlib import Path
@@ -33,7 +33,7 @@ def has_headroom(ordinal, *, reserve=False):
 
 
 def eligible(runtime, preference, slot):
-    if (os.name != "nt" or preference != "auto" or not runtime.torch_cuda
+    if (os.name != "nt" or preference not in ("auto", "rtx") or not runtime.torch_cuda
             or not os.environ.get("VC_HYBRID_VARIANT", "").startswith("torch-rtx-")
             or os.environ.get("VC_HYBRID_PHASE64") == "1"
             or os.environ.get("VC_HYBRID_PITCH_BATCH") == "1"
@@ -122,11 +122,12 @@ def _compile(trt, logger, source, shapes, output, *, strict=False):
     for i in range(network.num_inputs):
         tensor = network.get_input(i)
         tensor.shape = shapes[tensor.name]
+    outputs = set(output) if isinstance(output, tuple) else {output}
     for i in reversed(range(network.num_outputs)):
         tensor = network.get_output(i)
-        if tensor.name != output:
+        if tensor.name not in outputs:
             network.unmark_output(tensor)
-    if network.num_outputs != 1:
+    if {network.get_output(i).name for i in range(network.num_outputs)} != outputs:
         raise ValueError("Unexpected TensorRT-RTX outputs")
     config = builder.create_builder_config()
     if strict:
@@ -171,12 +172,37 @@ def resident_enabled(name):
     return name == "vec" and os.environ.get("VC_HYBRID_RTX_RESIDENT", "1") != "0"
 
 
-def _compact_encoder(source):
+def _expand_projection(graph, activation, binding, target):
+    """Keep the FP32 expansion local to its rank-three L12 projection."""
+    from onnx import TensorProto, helper, numpy_helper
+
+    # With short queries, independent Casts can all run before attention,
+    # leaving 324 MiB live at once. Depend on this layer's first activation.
+    # A finite activation selects the exact half bank, without rounding X.
+    index, zero = binding + "_index", binding + "_zero"
+    graph.initializer.extend([
+        numpy_helper.from_array(np.asarray(0, dtype=np.int64), index),
+        numpy_helper.from_array(np.asarray(0, dtype=np.float16), zero),
+    ])
+    first = activation
+    for axis in range(3):
+        scalar = f"{binding}_{axis}"
+        graph.node.append(helper.make_node("Gather", [first, index], [scalar], axis=0))
+        first = scalar
+    invalid, ready = binding + "_bad", binding + "_w"
+    graph.node.extend([
+        helper.make_node("IsNaN", [first], [invalid]),
+        helper.make_node("Where", [invalid, zero, binding], [ready]),
+        helper.make_node("Cast", [ready], [target], to=TensorProto.FLOAT),
+    ])
+
+
+def _compact_encoder(source, *, defer_projection=False):
     """Only externalize the known L12 projection layout, with exact round trips."""
     import onnx
     from onnx import helper, numpy_helper
 
-    model = onnx.load_from_string(source)
+    model = onnx.load_from_string(source) if isinstance(source, bytes) else source
     graph = model.graph
     tensors = {w.name: w for w in graph.initializer}
     targets = [n.input[1] for n in graph.node if n.op_type == "MatMul" and len(n.input) == 2
@@ -195,13 +221,22 @@ def _compact_encoder(source):
         if not np.array_equal(a, weights[name]):
             raise ValueError("HuBERT weights require full precision")
         graph.input.append(helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT16, a.shape))
-        casts.append(helper.make_node("Cast", [name], [key], to=onnx.TensorProto.FLOAT))
+        if not defer_projection:
+            casts.append(helper.make_node("Cast", [name], [key], to=onnx.TensorProto.FLOAT))
     del graph.initializer[:]
     graph.initializer.extend(tensors.values())
     nodes = list(graph.node)
     del graph.node[:]
-    graph.node.extend(casts)
-    graph.node.extend(nodes)
+    if defer_projection:
+        bindings = dict(zip(targets, weights))
+        for node in nodes:
+            if node.op_type == "MatMul" and node.input[1] in bindings:
+                x, key = node.input
+                _expand_projection(graph, x, bindings[key], key)
+            graph.node.append(node)
+    else:
+        graph.node.extend(casts)
+        graph.node.extend(nodes)
     onnx.checker.check_model(model)
     return model.SerializeToString(), weights
 
@@ -227,12 +262,12 @@ _encoders = WeakValueDictionary()
 _encoder_lock = Lock()
 
 
-def _encoder(torch, device, source):
+def _encoder(torch, device, source, *, build=None):
     key = device, sha256(source).digest()
     with _encoder_lock:
         encoder = _encoders.get(key)
         if encoder is None:
-            encoder = _Encoder(torch, device, source)
+            encoder = _Encoder(torch, device, build() if build else source)
             _encoders[key] = encoder
         return encoder, key[1]
 
@@ -572,7 +607,7 @@ _QUERY_LAYOUTS = {
 
 def query_level(preset, path, frames, decoder_frames, tail):
     if (_QUERY_WINDOWS.get(preset) != (frames, decoder_frames, tail)
-            or path.name != "content_vec_500.onnx" or not resident_enabled("vec")):
+            or path.name not in ("content_vec_500.onnx", "hubert_base.pt") or not resident_enabled("vec")):
         return None
     tier = preset[-1]
     if os.environ.get(f"VC_HYBRID_{tier.upper()}_QUERIES", "1") == "0":
@@ -609,18 +644,18 @@ def _content_queries(source, level):
     tag = "vc_" + level[0]
     for index, keep in layers:
         prefix = f"/hubert/encoder/layers.{index}/"
-        shape = nodes[prefix + "attention/Shape"]
+        shape = None if model.producer_name.startswith("hybrid-front-") else nodes[prefix + "attention/Shape"]
         query, key, value = [nodes[prefix + f"attention/{part}_proj/MatMul"] for part in "qkv"]
         residual = nodes[prefix + "Add"]
-        signal = shape.input[0]
-        if (shape.op_type != "Shape" or residual.op_type != "Add" or residual.input[0] != signal
+        signal = query.input[0] if shape is None else shape.input[0]
+        if ((shape is not None and shape.op_type != "Shape") or residual.op_type != "Add" or residual.input[0] != signal
                 or any(n.op_type != "MatMul" or n.input[0] != signal for n in (query, key, value))):
             raise ValueError("Unknown HuBERT attention")
         name = f"{tag}_query_{index}"
         args = [signal, constant(name + "_start", [-keep]), constant(name + "_end", [2147483647]),
                 constant(name + "_axis", [1])]
         extra.append(helper.make_node("Slice", args, [name]))
-        for n in (shape, query, residual):
+        for n in ((query, residual) if shape is None else (shape, query, residual)):
             n.input[0] = name
     last = nodes["/hubert/encoder/layers.11/final_layer_norm/Add_1"]
     if list(last.output) != ["unit12"] or any("unit12" in n.input and n.op_type != "Mul" for n in graph.node):
@@ -677,9 +712,20 @@ def precise_cuts(tail, level):
     return None
 
 
+def single_row(name, path, frames):
+    # 24 hops plus 7 input hops and the STFT right endpoint = 32.
+    return name == "f0" and frames == 24 * 480 and path.suffix.lower() == ".pt"
+
+
 def stage_source(api, name, path, frames, tail, level, *, fused=True):
     cuts = sample_cuts(tail, level) if fused and name == "rvc" else None
-    if cuts:
+    if name in ("vec", "f0") and path.suffix.lower() == ".pt":
+        if __package__:
+            from .front_graph import build
+        else:
+            from front_graph import build
+        source = build(name, path, single_row=single_row(name, path, frames)).SerializeToString()
+    elif cuts:
         if __package__:
             from . import precision
         else:
@@ -746,10 +792,26 @@ def _load_stage(api, name, path, frames, ordinal, tail, level, pipeline, workspa
         if not fused:
             key += ("unfused",)
         digest = sha256(repr(key).encode())
+        if single_row(name, path, frames):
+            digest.update(b"rmvpe-single-row-v1")
         encoder = None
+        # A PT-backed plan needs no intermediate files. Materialize its graph
+        # only on a cache miss (or to upload the shared L12 projections).
+        checkpoint = name in ("vec", "f0") and path.suffix.lower() == ".pt"
+        if checkpoint:
+            if __package__:
+                from . import front_graph
+            else:
+                import front_graph
+            identity = front_graph.identity(name, path)
         if resident:
-            encoder, fingerprint = _encoder(torch, device, path.read_bytes())
+            if checkpoint:
+                encoder, fingerprint = _encoder(torch, device, identity, build=lambda: front_graph.build(name, path))
+            else:
+                encoder, fingerprint = _encoder(torch, device, path.read_bytes())
             digest.update(b"resident-l12-v1" + fingerprint)
+        elif checkpoint:
+            digest.update(identity)
         else:
             with path.open("rb") as source:
                 for block in iter(lambda: source.read(1024 * 1024), b""):

@@ -4,15 +4,21 @@
 
 **Hybrid is the default inference engine for [Voice Changer](https://github.com/yomihime/voice-changer).** Developed and maintained by [如月怜 (yomihime)](https://github.com/yomihime), it offers five RVC v2 presets for different listening and compute needs. Beatrice V2 rc.0 runs through ONNX.
 
-Use **Hybrid 1.19.0** with [Desktop 1.0.0](https://github.com/yomihime/voice-changer/releases/tag/v1.0.0) and select Hybrid, **TensorRT-RTX** and **PyTorch CUDA** in Server’s Components tab. RTX acceleration requires a compatible Ampere or newer RTX GPU. For RTX 20 series and other NVIDIA cards, use a compatible PyTorch CUDA build.
+This source build needs a Server that supports Hybrid 1.20. Stay on Hybrid 1.19 with Desktop 1.0.0.
 
-In Client, Auto prioritizes TensorRT-RTX with Ultra Quality A, Quality E, Balanced D, Performance F or Ultra Performance G for standard 48 kHz RVC v2 PTH voices with F0. Use the default embedder with CUDA Graph on and pitch batching off. A supports up to 10 seconds of extra inference history.
+With Hybrid 1.20, a supported RTX card and a standard 32/40/48 kHz RVC v2 PTH voice with F0, **TensorRT-RTX** alone runs all five presets. Select both components to switch to PyTorch CUDA as well. For older cards such as the RTX 20 series, choose a compatible PyTorch CUDA build.
 
-The first run converts and compiles a copy, keeping your original PTH. Later runs reuse the local cache. If preparation fails, Hybrid falls back to PyTorch CUDA. You can also select PyTorch CUDA to read the PTH directly.
+With both installed, Auto prefers TensorRT-RTX for standard 48 kHz RVC v2 PTH voices with F0, the default embedder, CUDA Graph on and pitch batching off.
+
+Choose **Auto**, **TensorRT-RTX** or **PyTorch CUDA** under **Inference → Runtime**. Auto is a good starting point. A manual choice stays pinned and reports an error if unavailable.
+
+Starting with Hybrid 1.20, Server reuses matching `hubert_base.pt` and `rmvpe.pt` files. PyTorch reads them directly. TensorRT-RTX converts them in memory. OpenVINO and ONNX Runtime generate and cache only the graphs they need on first use. With a standard PTH voice you can skip ONNX Runtime and OpenVINO.
 
 Hybrid RVC uses GPU memory more efficiently and reduces work on the CPU and Intel integrated graphics. During sustained silence, Hybrid pauses some calculations and keeps the audio history needed when speech resumes.
 
 Try a 200 ms block with your usual games open. If playback stays smooth, try 160 ms and then 120 ms.
+
+Auto selects the runtime. You choose the quality preset, and it stays put even when a game gets busy.
 
 <a id="presets"></a>
 
@@ -41,7 +47,7 @@ Examples use resident ContentVec on TensorRT-RTX, 200 ms blocks and 3 s of extra
 | Beatrice V2 rc.0 ZIP | Try **OpenVINO CPU** in Exclusive mode. Leave the ZIP intact. |
 
 1. Open `Start.bat` in the [desktop package](https://github.com/yomihime/voice-changer/releases) to launch both apps.
-2. Choose Hybrid and your runtimes in Server’s Components tab, then confirm the download. RVC also needs the ContentVec 500 and RMVPE weights.
+2. In Server → Components, choose Hybrid and your runtimes. For RVC, get the two weights listed for your engine version.
 3. Start the service and import a voice you have permission to use in Client. For RVC, try Auto with the Quality preset first.
 
 If you hear gaps, try Balanced, then Performance for a little more headroom. Up to five compatible RVC sessions can share models. Everyone gets their own pitch controls and audio buffer.
@@ -64,5 +70,6 @@ On Windows, install [AMD PyTorch](https://rocm.docs.amd.com/projects/radeon-ryze
 
 [Guide](https://github.com/yomihime/voice-changer/blob/master/docs/README.en.md) · [Follow the audio](https://github.com/yomihime/voice-changer/blob/master/docs/architecture.en.md)
 
+[Weight sources and terms](WEIGHTS.md)
 
 Hybrid code uses the [MIT license](LICENSE). Voice models, pretrained weights and runtimes have separate terms. Beatrice runs through ONNX. The official DLL is not bundled.

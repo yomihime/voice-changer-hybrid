@@ -1,4 +1,4 @@
-"""PyTorch execution of the two bundled RVC front ends. No checkpoint downloads."""
+"""PyTorch execution of shared RVC checkpoints and legacy ONNX front ends."""
 import hashlib
 
 import onnx
@@ -14,6 +14,28 @@ DIGESTS = {
 
 
 def load(name, path, device, level):
+    if path.suffix.lower() == ".pt":
+        if __package__:
+            from .front_weights import read
+        else:
+            from front_weights import read
+        arrays, blocks = read(name, path)
+        half = {k for k in arrays if level == "e" and k.startswith("/hubert/encoder/layers.")
+                and k.endswith("/Transpose_output_0")}
+        if level in ("f", "g"):
+            half.update(k for n in blocks if n.op_type in ("Conv", "ConvTranspose")
+                        and _half_block(n.name, level) for k in n.input[1:])
+        weights = {}
+        for k, array in arrays.items():
+            value = torch.from_numpy(array)
+            if k in half:
+                value = value.half()
+            weights[k] = value if any(t + "_proj" in k for t in "qkv") else value.to(device)
+        if name == "vec":
+            _pack_qkv(weights, device)
+            return _content(weights, level, True)
+        return _pitch(blocks, weights, direct=True, fast=level == "g" and not torch.version.hip)
+
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != DIGESTS[name]:
         raise ValueError(f"PyTorch {name} requires the standard Hybrid front end")
@@ -162,23 +184,30 @@ def _operator(node, w, *, fast=False):
             "Add": torch.add, "Concat": lambda *xs: torch.cat(xs, 1)}[op]
 
 
-def _pitch(nodes, w, *, fast=False):
-    window = w[nodes[3].input[2]]
-    mel = w["rmvpe.mel_extractor.mel_basis"]
-    start, end = nodes[26].output[0], nodes[344].output[0]
+def _pitch(nodes, w, *, fast=False, direct=False):
+    if direct:
+        blocks = nodes
+        start, end = "features", nodes[-1].output[0]
+        window, mel, centers = w["window"], w["mel"], w["centers"]
+        gru = _gru(w["gru_w"], w["gru_r"], w["gru_b"])
+        fc, bias = w["fc"], w["bias"]
+    else:
+        blocks = nodes[27:345]
+        window = w[nodes[3].input[2]]
+        mel = w["rmvpe.mel_extractor.mel_basis"]
+        start, end = nodes[26].output[0], nodes[344].output[0]
+        gru = _gru(*(w[k] for k in nodes[356].input[1:4]))
+        fc, bias = w[nodes[360].input[1]], w["rmvpe.model.fc.1.bias"]
+        centers = w["/rmvpe/Constant_23_output_0"]
     # Keep skip connections until their last consumer, not every activation
     # until the GRU. This also bounds the captured graph's private pool.
-    blocks = nodes[27:345]
     last = {key: i for i, n in enumerate(blocks) for key in n.input if key not in w}
     plan = []
     for i, n in enumerate(blocks):
         inputs = tuple(k for k in n.input if k in last)
         release = tuple(k for k in inputs if last[k] == i)
         plan.append((_operator(n, w, fast=fast), inputs, n.output[0], release))
-    gru = _gru(*(w[k] for k in nodes[356].input[1:4]))
-    fc, bias = w[nodes[360].input[1]], w["rmvpe.model.fc.1.bias"]
     bins = torch.arange(360, device=window.device)
-    centers = w["/rmvpe/Constant_23_output_0"]
 
     def run(waveform, threshold):
         spectrum = torch.stft(waveform, 1024, 160, window=window, return_complex=True)

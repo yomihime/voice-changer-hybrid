@@ -249,6 +249,9 @@ def fused_tail(data, frames, cuts):
     """Fold validated 48 kHz residual trims into the two branches of each upsampler."""
     model = onnx.load_from_string(data)
     graph = model.graph
+    if (graph.output[0].type.tensor_type.shape.dim[0].dim_value in (frames * 320, frames * 400)
+            and any(n.name == "vc_rate_tail" for n in graph.node)):
+        return data
     if (frames not in (40, 60) or graph.output[0].type.tensor_type.shape.dim[0].dim_value != frames * 480
             or len(cuts) != 4 or not _trim_residuals(graph, frames, 480, fast=frames == 40, sample_cuts=cuts)):
         raise ValueError("Unsupported decoder sample boundary")
@@ -333,6 +336,23 @@ def waveform_tail(data: bytes, frames: int, *, crop_flow=True, crop_stages=False
     meta = {p.key: p.value for p in model.metadata_props}
     rate = json.loads(meta.get("metadata", "{}")).get("samplingRate")
     total = next(p for p in graph.input if p.name == "feats").type.tensor_type.shape.dim[1].dim_value
+    if rate in (32000, 40000) and any("vc_excitation_grid" in n.output for n in graph.node):
+        # These upsampling kernels have different receptive fields. Keep the
+        # entire generator and crop only its PCM output before the host copy.
+        if not 0 < frames <= total or len(graph.output) != 1:
+            raise ValueError("Unsupported waveform window")
+        length = frames * (rate // 100)
+        for node in graph.node:
+            if "audio" in node.output:
+                node.output[list(node.output).index("audio")] = "vc_full_audio"
+        for name, value in (("vc_start", -length), ("vc_end", 2147483647)):
+            tensor = numpy_helper.from_array(np.asarray([value], np.int64), name)
+            graph.node.append(helper.make_node("Constant", [], [name], value=tensor))
+        graph.node.append(helper.make_node("Slice", ["vc_full_audio", "vc_start", "vc_end"],
+                                           ["audio"], name="vc_rate_tail"))
+        graph.output[0].type.tensor_type.shape.dim[0].dim_value = length
+        onnx.checker.check_model(model)
+        return model.SerializeToString()
     # Never fall back to the long-window cuts on the 200 ms history path.
     fast_trim = fast and frames == 40 and crop_stages and precise_cuts == (0, 5, 5, 5)
     if fast and (rate != 48000 or (not fast_trim and (crop_stages or precise_cuts is not None))
@@ -391,7 +411,7 @@ def waveform_tail(data: bytes, frames: int, *, crop_flow=True, crop_stages=False
     if fast_trim:
         _trim_residuals(graph, frames, hop, precise_cuts=precise_cuts, fast=True)
     elif crop_stages:
-        precise = (hop == 480 and frames == 60 and precise_cuts is not None
+        precise = (hop == 480 and frames in (60, 80) and precise_cuts is not None
                    and len(precise_cuts) == 4 and all(type(n) is int and 0 <= n < 26 for n in precise_cuts)
                    and list(precise_cuts) == sorted(precise_cuts))
         if not precise or not _trim_residuals(graph, frames, hop, precise_cuts=precise_cuts):

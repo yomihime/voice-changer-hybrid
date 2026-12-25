@@ -148,6 +148,8 @@ def probe(runtime, stage=None, model=None, frames=9600, tier=None):
 
     start = perf_counter()
     if stage:
+        if not use_hip() and stage in ("vec", "f0") and Path(model).suffix.lower() == ".pt":
+            model = runtime.graph_path(stage, model)
         if tier:
             frames, tail = runtime.tier_shape(stage, frames, tier)
         else:
@@ -198,7 +200,7 @@ def main():
 
     parser = argparse.ArgumentParser(description="Probe experimental ROCm in an isolated process")
     parser.add_argument("--stage", choices=("vec", "f0", "rvc"))
-    parser.add_argument("--model", help="Hybrid ONNX graph or original RVC v2 PTH for PyTorch")
+    parser.add_argument("--model", help="Hybrid ONNX graph, standard PT front end or RVC v2 PTH for PyTorch")
     parser.add_argument("--frames", type=int, default=9600)
     parser.add_argument("--tier", choices=list("aedfg"), help="Use --frames as the PCM block length")
     parser.add_argument("--hip-graph", action="store_true", help="Probe PyTorch HIP capture and checked replay")
