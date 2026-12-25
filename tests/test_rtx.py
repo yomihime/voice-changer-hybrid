@@ -12,6 +12,27 @@ from hybrid.transport import Transport
 
 
 class TensorRtx(unittest.TestCase):
+    def test_manual_rtx_is_per_card_and_requires_a_standard_pth(self):
+        cards = [dict(id=0, name="RTX", rtx=True), dict(id=1, name="older", rtx=False)]
+        with patch.dict(os.environ, dict(VC_HYBRID_POLICY="333", VC_HYBRID_ACCEL="graph",
+                                       VC_HYBRID_VARIANT="torch-rtx-cuda"), clear=True), \
+                patch.object(policy, "find_spec", return_value=object()), \
+                patch.object(policy, "torch_devices", return_value=cards):
+            options = policy.Policy("cuda-all")
+            self.assertIn("rtx", options.runtimes)
+            voice = SimpleNamespace(checkpoint=Path("voice.pth"), metadata=dict(f0=True, samplingRate=48000))
+            for name in policy.RTX_PROFILES:
+                self.assertEqual(options.compatible(voice, name, "rtx"), "torch")
+            for name in ("cpu", "mix-g1a-g1a-g1a"):
+                with self.assertRaises(ValueError):
+                    options.compatible(voice, name, "rtx")
+            with self.assertRaises(ValueError):
+                options.compatible(voice, "cuda-all", "rtx", embedder="override")
+            voice.metadata["samplingRate"] = 40000
+            with self.assertRaises(ValueError):
+                options.compatible(voice, "cuda-all", "rtx")
+            self.assertEqual(options.compatible(voice, "cuda-all", "torch"), "torch")
+
     def test_rtx_keeps_base_cuda_profiles_and_respects_permissions(self):
         settings = dict(VC_HYBRID_POLICY="333", VC_HYBRID_ACCEL="graph",
                         VC_HYBRID_RUNTIMES="torch,ort,ov", VC_HYBRID_WARM_PROFILES="")

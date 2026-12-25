@@ -145,10 +145,12 @@ def read_slot(root, number):
     needs_export = False
     model = source
     variant = os.environ.get("VC_HYBRID_VARIANT")
+    native_grid = (variant == "rtx-only" and not data["isONNX"] and data["samplingRate"] != 48000
+                   and data.get("hybridGrid") != 1)
     if variant == "torch-cuda" or (variant == "torch-rtx-cuda" and data["isONNX"]):
         if data["isONNX"]:
             raise ValueError("PyTorch CUDA requires the original RVC v2 PTH")
-    elif data.get("hybridFile") and os.path.lexists(entry.folder / data["hybridFile"]):
+    elif not native_grid and data.get("hybridFile") and os.path.lexists(entry.folder / data["hybridFile"]):
         # snapshot validated the derived filename against the canonical leaf.
         model = entry.folder / data["hybridFile"]
         if not safe_stat(model).st_size:
@@ -161,6 +163,8 @@ def read_slot(root, number):
             raise ValueError("Missing Hybrid decoder")
         stat = safe_stat(source)
         identity = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        if native_grid:
+            identity += ("native-grid-1",)
         key = hashlib.sha256(str(identity).encode()).hexdigest()[:20]
         model = source.parent / f"rvc-{key}.hybrid.onnx"
         needs_export = not os.path.lexists(model)

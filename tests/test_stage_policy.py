@@ -17,6 +17,32 @@ class StageOptions(unittest.TestCase):
         self.enterContext(patch.object(policy, "cuda_devices", return_value=self.cards))
         self.base = SimpleNamespace(engine=object(), precision_supported=True, profile="cpu", routes={})
 
+    def test_standalone_presets_and_driver_gate(self):
+        os.environ.update(VC_HYBRID_VARIANT="rtx-only", VC_CHECK_RVC_IMPORTS="0")
+        policy.installed_runtimes.return_value = ("tensorrt_rtx_bindings",)
+        probe = self.enterContext(patch.object(policy, "standalone_devices", return_value=[]))
+        with self.assertRaisesRegex(ValueError, "compatible RTX"):
+            policy.Policy("cuda-all")
+        for ordinal in (0, 1):
+            probe.return_value = [dict(id=ordinal, name="RTX", rtx=True)]
+            p = policy.Policy("cuda-all")
+            self.assertEqual(p.runtimes, ("rtx",))
+            self.assertEqual(len(p.profiles), 5)
+            voice = SimpleNamespace(metadata={"samplingRate": 48000, "f0": True})
+            for name in p.profiles:
+                self.assertEqual(p.compatible(voice, name), "rtx")
+                self.assertEqual(policy.gpu_ids(name), (ordinal,))
+                with self.assertRaises(ValueError):
+                    p.compatible(voice, name, "torch")
+            for rate in (32000, 40000):
+                self.assertEqual(p.compatible(SimpleNamespace(metadata=voice.metadata | dict(samplingRate=rate)), p.initial), "rtx")
+            for bad in (dict(f0=False), dict(samplingRate=44100)):
+                with self.assertRaises(ValueError):
+                    p.compatible(SimpleNamespace(metadata=voice.metadata | bad), p.initial)
+        os.environ["VC_HYBRID_POLICY"] = "313"
+        with self.assertRaises(ValueError):
+            policy.Policy("cuda-all")
+
     def test_round_trip(self):
         p = policy.Policy("cpu")
         name = "mix-g1e-g0f-g1d"

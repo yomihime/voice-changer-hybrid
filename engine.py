@@ -1,6 +1,6 @@
 """Device-independent, single-owner RVC v2 streaming engine."""
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 from threading import Lock
@@ -73,6 +73,10 @@ def _correct_octaves(hz, audio):
             result.reshape(-1)[j + 2] = target[j]
             count += 1
     return result, count
+
+
+# Limit speculative reads only. Explicit mixing still accepts larger indexes.
+INDEX_PREWARM_BYTES = 64 * 1024 * 1024
 
 
 class _Indexes:
@@ -193,9 +197,31 @@ class Engine:
         self.reset()
         try:
             tone = np.sin(np.arange(frames) * (2 * np.pi * 220 / 48000))
-            self.process((tone * 4096).astype(np.int16), options)
+            block = (tone * 4096).astype(np.int16)
+            self.process(block, options)
+            if not options.index_rate:
+                self._warm_optional_index()
+            warm = getattr(self.runtime, "warm_history", None)
+            if warm and warm() and not self.octave_guard:
+                # Three full-window blocks, then one staged update and one
+                # captured update. The first block above also warms FAISS.
+                no_index = replace(options, index_rate=0.)
+                for _ in range(4):
+                    self.process(block, no_index)
         finally:
             self.reset()
+
+    def _warm_optional_index(self):
+        """Prime the shared CPU search without mixing into a stream."""
+        if not self.index_path or self._index is not None:
+            return
+        try:
+            if 0 < Path(self.index_path).stat().st_size <= INDEX_PREWARM_BYTES:
+                self._neighbors(np.zeros((1, 768), np.float32))
+        except (ImportError, OSError, RuntimeError, ValueError, MemoryError, AttributeError, TypeError):
+            # A failed optional probe must not leave a half-initialized index.
+            # An explicit request will retry and surface the actual error.
+            self._index = None
 
     def _neighbors(self, units):
         if not self.index_path:
@@ -314,16 +340,21 @@ class Engine:
         start = perf_counter()
         self._corrections = 0
         lengths = win.graph_frames, win.decoder_graph_frames, win.pitch_graph_frames, win.waveform
-        if lengths != self._frames:
+        if lengths != self._frames or (self._window is not None and win.block != self._window.block
+                                       and hasattr(self.runtime, "plan_window")):
             self.reset()
             self._frames = None
+            if hasattr(self.runtime, "plan_window"):
+                self.runtime.plan_window(win)
             self.runtime.configure(*lengths)
             stages = self.runtime.info()["stages"]
             inputs = stages["rvc"]["inputs"]
             self._external = "noise" in inputs
             self._pitch_input = "pitch" in inputs or "feats" not in inputs
             self._can_rest = ({"noise", "phase", "excitation", "pitch"} <= set(inputs)
-                              and all(stages.get(k, {}).get("stateless") is True for k in ("vec", "f0", "rvc")))
+                              and all(stages.get(k, {}).get("stateless") is True or
+                                      (k == "vec" and stages.get(k, {}).get("reseedAfterIdle") is True)
+                                      for k in ("vec", "f0", "rvc")))
             self._frames = lengths
         if win != self._window:
             self.reset()
@@ -344,6 +375,8 @@ class Engine:
                 and (not options.index_rate or self._index is not None)):
             return self._idle(state, win, options, generated, start)
         self._silent_pitch = None
+        if hasattr(self.runtime, "begin_block"):
+            self.runtime.begin_block(state)
         prep = perf_counter()
         pipeline = (not options.index_rate and not self.octave_guard and self._external
                     and getattr(self.runtime, "run_pipeline", None))

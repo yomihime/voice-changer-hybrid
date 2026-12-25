@@ -5,12 +5,65 @@ import tempfile
 import threading
 import unittest
 import wave
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 from hybrid.convert import pcm16, render
 from hybrid.engine import Engine, Options
 from hybrid.stream import BLOCKS, DELAY, HOP, OVERLAP, SEARCH, Timeline, Window, match_level
+
+
+class IndexWarmupTests(unittest.TestCase):
+    def test_index_prewarm_is_optional_bounded_and_does_not_enable_mixing(self):
+        rt = SimpleNamespace()
+        engine = Engine(None, None, runtime=rt, index=Path("optional.index"))
+        engine.process = Mock()
+        engine._neighbors = Mock(side_effect=RuntimeError("unavailable"))
+        with patch.object(Path, "stat", return_value=SimpleNamespace(st_size=4096)) as stat:
+            engine.warmup(9600)
+            engine._neighbors.assert_called_once()
+            self.assertEqual(engine.process.call_args.args[1].index_rate, 0)
+            self.assertIsNone(engine._index)
+            stat.return_value.st_size = 65 * 1024 ** 2
+            engine.warmup(9600)
+            stat.return_value.st_size = 0
+            engine.warmup(9600)
+            stat.return_value.st_size = 4096
+            engine.warmup(9600, Options(index_rate=.5))
+            engine._neighbors.assert_called_once()
+            # A failed optional load may be retried after a component install.
+            engine.warmup(9600)
+            self.assertEqual(engine._neighbors.call_count, 2)
+
+    def test_index_prewarm_without_backend_metadata(self):
+        engine = Engine(None, None, runtime=SimpleNamespace(), index=Path("optional.index"))
+        engine.process = Mock()
+        index = Mock()
+        index.search.return_value = (np.zeros((1, 1)), np.zeros((1, 1), dtype=int))
+        index.reconstruct_batch.return_value = np.ones((1, 768), np.float32)
+        engine._indexes.load = Mock(return_value=index)
+        with patch.object(Path, "stat", return_value=SimpleNamespace(st_size=64 * 1024 ** 2)):
+            engine.warmup(9600)
+            engine.warmup(9600)
+        engine._indexes.load.assert_called_once_with(engine.index_path)
+        index.search.assert_called_once()
+        self.assertIs(engine._index, index)
+        self.assertIsNone(engine.timeline)
+        self.assertEqual(engine.process.call_args.args[1].index_rate, 0)
+
+    def test_failed_optional_query_does_not_leave_a_partial_index(self):
+        engine = Engine(None, None, runtime=SimpleNamespace(), index=Path("optional.index"))
+        engine.process = Mock()
+        index = Mock()
+        index.search.side_effect = RuntimeError("broken index")
+        engine._indexes.load = Mock(return_value=index)
+        with patch.object(Path, "stat", return_value=SimpleNamespace(st_size=1024)):
+            engine.warmup(9600)
+        self.assertIsNone(engine._index)
+        with self.assertRaisesRegex(RuntimeError, "broken index"):
+            engine._neighbors(np.zeros((1, 768), np.float32))
 
 
 class Sessions:

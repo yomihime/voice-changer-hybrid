@@ -60,6 +60,7 @@ class PortableQuality(unittest.TestCase):
         self.assertNotEqual(r._key("rvc", p, 147840), r._key("rvc", p, 82560))
         self.assertEqual(r._key("vec", p, 147840), r._key("vec", p, 82560))
 
+    @patch.dict(os.environ, VC_HYBRID_OV_GPU_POLYPHASE="0")
     def test_openvino_graph_identity_and_explicit_precision(self):
         p = Path(__file__)
         f, g = (runtime.Runtime(p, ".", "mix-v0h-v0h-v0h-q"+level) for level in "fg")
@@ -71,6 +72,18 @@ class PortableQuality(unittest.TestCase):
             self.assertIn("tierFallback", info)
             self.assertEqual(build.call_args.args[4:], ("GPU.0", True, 60))
 
+    def test_accelerator_exhausts_optimized_and_plain_tail_before_full_window(self):
+        with patch.dict(os.environ, VC_HYBRID_OV_GPU_POLYPHASE="1"), patch.object(
+                runtime, "_compile_ov", side_effect=[RuntimeError(), ValueError(), ("ok", {})]) as compiler:
+            run, info = runtime._openvino(None, "rvc", "voice", 147840, "GPU.0", waveform_frames=60)
+            self.assertEqual((run, info), ("ok", {"waveformFallback": "ValueError"}))
+            calls = compiler.call_args_list
+            self.assertEqual([c.args[4:7] for c in calls],
+                             [("GPU.0", False, 60), ("GPU.0", False, 60), ("GPU.0", False, None)])
+            self.assertTrue(calls[0].kwargs["polyphase"])
+            self.assertNotIn("polyphase", calls[1].kwargs)
+
+    @patch.dict(os.environ, VC_HYBRID_OV_GPU_POLYPHASE="0")
     def test_unsupported_tail_preserves_provider(self):
         for device in ("NPU", "CPU", "GPU.0"):
             with patch.object(runtime, "_compile_ov", side_effect=[ValueError(), ("ok", {})]) as compile:

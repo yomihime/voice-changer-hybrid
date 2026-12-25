@@ -117,6 +117,7 @@ RUNTIMES = {
     "torch-ov": ("torch", "openvino"),
     "torch-all": ("torch", "onnxruntime", "openvino"),
 }
+RUNTIMES["rtx-only"] = ("tensorrt_rtx_bindings",)
 RUNTIMES.update({key.replace("torch-", "torch-rtx-"): value
                  for key, value in RUNTIMES.items() if key.startswith("torch-")})
 
@@ -125,8 +126,8 @@ def installed_runtimes():
     variant = os.environ.get("VC_HYBRID_VARIANT", "cuda")
     if variant not in RUNTIMES:
         raise ValueError("Unknown Hybrid runtime variant")
-    names = {"torch": "torch", "ort": "onnxruntime", "ov": "openvino"}
-    allowed = os.environ.get("VC_HYBRID_RUNTIMES", "torch,ort,ov").split(",")
+    names = {"torch": "torch", "ort": "onnxruntime", "ov": "openvino", "rtx": "tensorrt_rtx_bindings"}
+    allowed = os.environ.get("VC_HYBRID_RUNTIMES", "rtx" if variant == "rtx-only" else "torch,ort,ov").split(",")
     if not set(allowed) <= names.keys() or len(allowed) != len(set(allowed)):
         raise ValueError("Invalid Hybrid runtime permissions")
     return tuple(names[key] for key in allowed if names[key] in RUNTIMES[variant]
@@ -170,11 +171,43 @@ def cuda_devices():
         return []
 
 
+def standalone_devices():
+    """The installed wheels alone do not establish usable RTX hardware."""
+    if os.name != "nt":
+        return []
+    import ctypes as ct
+    import tensorrt_rtx_bindings
+    if __package__:
+        from .rtx import supported
+    else:
+        from rtx import supported
+    driver = ct.WinDLL("nvcuda.dll", winmode=0x800)
+    version, device, major, minor, tcc = (ct.c_int() for _ in range(5))
+    cards = cuda_devices()
+    if driver.cuDriverGetVersion(ct.byref(version)) or version.value < 13000:
+        return []
+    result = []
+    for card in cards:
+        if (not driver.cuDeviceGet(ct.byref(device), card["id"])
+                and all(not driver.cuDeviceGetAttribute(ct.byref(v), key, device)
+                        for key, v in ((75, major), (76, minor), (35, tcc)))
+                and not tcc.value and supported(card["name"], (major.value, minor.value))):
+            result.append(dict(card, rtx=True))
+    return result
+
+
 def torch_devices():
     import torch
     if torch.version.hip or not torch.version.cuda or not torch.cuda.is_available():
         return []
-    return [dict(id=i, name=torch.cuda.get_device_name(i))
+    if __package__:
+        from .rtx import supported
+    else:
+        from rtx import supported
+    rtx = (os.name == "nt" and os.environ.get("VC_HYBRID_VARIANT", "").startswith("torch-rtx-")
+           and os.environ.get("VC_HYBRID_PHASE64") != "1" and os.environ.get("VC_HYBRID_PITCH_BATCH") != "1")
+    return [dict(id=i, name=torch.cuda.get_device_name(i),
+                 rtx=rtx and supported(torch.cuda.get_device_name(i), torch.cuda.get_device_capability(i)))
             for i in range(min(torch.cuda.device_count(), 16))]
 
 
@@ -198,6 +231,7 @@ class Policy:
             raise ValueError("Invalid Hybrid execution policy")
         self.metrics = os.environ.get("VC_HYBRID_METRICS") == "1"
         variant = os.environ.get("VC_HYBRID_VARIANT", "cuda")
+        self.native_rtx = variant == "rtx-only"
         self.torch_cuda = False
         modules = installed_runtimes()
         self.beatrice_ort = "onnxruntime" in modules
@@ -214,24 +248,32 @@ class Policy:
         self.ort_cuda = ("ORT" in devices and base_variant in ("cuda", "cuda-only", "torch-ort", "torch-all")
                          and (self.mask != "111" and cuda_available() if self.enabled else initial.startswith("cuda")))
         self.cards = []
+        if self.native_rtx:
+            if "tensorrt_rtx_bindings" not in modules or "1" in self.mask or not graph:
+                raise ValueError("TensorRT-RTX requires its bindings and all three CUDA stages")
+            if os.environ.get("VC_CHECK_RVC_IMPORTS") != "1":
+                self.cards = standalone_devices()
+                if not self.cards:
+                    raise ValueError("TensorRT-RTX needs a compatible RTX GPU and CUDA 13 driver")
         if "torch" in modules and "1" not in self.mask and graph:
             try:
                 self.cards = torch_devices()
             except (ImportError, AttributeError, OSError, RuntimeError):
                 pass
             self.torch_cuda = bool(self.cards)
-        if not devices and not self.torch_cuda:
+        if not devices and not self.torch_cuda and not self.native_rtx:
             if os.environ.get("VC_CHECK_RVC_IMPORTS") == "1" and "torch" in modules:
                 # Package probing imports extensions with no user data or GPU session.
                 self.torch_cuda = True
             elif "VC_HYBRID_VARIANT" in os.environ:
                 raise ValueError("No permitted Hybrid runtime or compatible CUDA Graph device")
-        self.cuda = self.ort_cuda or self.torch_cuda
+        self.cuda = self.ort_cuda or self.torch_cuda or self.native_rtx
         if not self.cards and self.enabled and self.ort_cuda:
             self.cards = cuda_devices()
         self.torch_only = self.torch_cuda and not devices
+        self.rtx_cards = {c["id"] for c in self.cards if c.get("rtx")}
         self.runtimes = tuple(key for key, available in (
-            ("torch", self.torch_cuda), ("ort", self.ort_cuda or (self.beatrice_ort and self.mask != "222")),
+            ("torch", self.torch_cuda), ("rtx", bool(self.rtx_cards)), ("ort", self.ort_cuda or (self.beatrice_ort and self.mask != "222")),
             ("ov", self.beatrice_ov and (self.mask != "222" or "1" in os.environ.get("VC_HYBRID_OV_GPU", ""))))
             if available)
         if self.cuda:
@@ -264,6 +306,12 @@ class Policy:
         self.profiles = tuple(key for key, route in ROUTES.items() if (graph or key not in PRECISION) and all(
             device in devices and bit != ("1" if device == "CUDA" else "2")
             for bit, device in zip(self.mask, route)))
+        if self.native_rtx:
+            self.profiles = tuple(p for p in self.profiles if p in RTX_PROFILES)
+            if self.cards and 0 not in self.rtx_cards:
+                card = self.cards[0]["id"]
+                self.profiles = tuple("mix-" + "-".join(f"g{card}{PRECISION.get(p, {}).get(k, 'a')}"
+                                                         for k in STAGES) for p in self.profiles)
         if not self.ort_cuda and self.torch_cuda:
             self.profiles = tuple(p for p in self.profiles if "CUDA" not in ROUTES[p] or
                                   ROUTES[p] == ROUTES["cuda-all"])
@@ -276,6 +324,7 @@ class Policy:
             if initial not in self.profiles and not (initial.startswith("npu") and "CPU" in devices):
                 raise ValueError("Hybrid profile requires unavailable components")
         self.initial = (initial if not self.enabled or initial in self.profiles else self.profiles[0])
+        self.initial = self.cpu_default(self.initial)
         self.warm = ()
         if self.enabled:
             names = os.environ.get("VC_HYBRID_WARM_PROFILES", "")
@@ -287,6 +336,13 @@ class Policy:
                 if ((":" in item and pin not in self.runtimes) or
                         not (name in self.profiles or self._allows_mix(name, True))):
                     raise ValueError("Unsupported Hybrid startup profiles")
+            self.warm = tuple(dict.fromkeys(self.cpu_default(item) for item in self.warm))
+
+    def cpu_default(self, name):
+        if not self.enabled or os.environ.get("VC_HYBRID_CPU_DEFAULT") != "g":
+            return name
+        candidate = {"cpu": "mix-c-c-c-qg", "ort": "mix-o-o-o-qg", "cpu-compact": "mix-o-o-c-qg"}.get(name)
+        return candidate if candidate and self._allows_mix(candidate, True) else name
 
     def available(self, base):
         if base.engine is not None and base.precision_supported:
@@ -316,7 +372,17 @@ class Policy:
             if preference != "auto":
                 raise ValueError("Runtime override unavailable")
             return "mixed"
-        if (self.torch_cuda and preference in ("auto", "torch") and slot.checkpoint and not embedder
+        if self.native_rtx:
+            if (preference not in ("auto", "rtx") or not rtx_preset(profile) or embedder
+                    or gpu_ids(profile)[0] not in self.rtx_cards or not slot.metadata.get("f0")
+                    or slot.metadata.get("samplingRate") not in (32000, 40000, 48000)):
+                raise ValueError("Standalone TensorRT-RTX requires a 32/40/48 kHz RVC v2 F0 model and a supported preset")
+            return "rtx"
+        if preference == "rtx" and (
+                not rtx_preset(profile) or gpu_ids(profile)[0] not in self.rtx_cards
+                or not slot.metadata.get("f0") or slot.metadata.get("samplingRate") != 48000):
+            raise ValueError("TensorRT-RTX unavailable for this GPU, model or profile")
+        if (self.torch_cuda and preference in ("auto", "torch", "rtx") and slot.checkpoint and not embedder
                 and route == ROUTES["cuda-all"] and (not mix or len(set(mix[2].values())) == 1)):
             return "torch"
         ort = any(d in ("ORT", "CUDA") for d in route)
@@ -338,6 +404,8 @@ class Policy:
         return profile in self.profiles or self._allows_mix(profile, True)
 
     def permits(self, base, profile, *, shared=False):
+        if self.native_rtx and not rtx_preset(profile):
+            return False
         if self.torch_cuda and not self.ort_cuda:
             mix = parse_mix(profile)
             if mix and "CUDA" in mix[0] and (mix[0] != ROUTES["cuda-all"] or len(set(mix[2].values())) != 1):
@@ -366,7 +434,7 @@ class Policy:
                 options[stage].remove("r")
             extra.update(stageOptions=options, cudaDevices=self.cards, qualityTiers=list("aedfg"),
                          runtimes=list(self.runtimes), cudaRuntimes=[key for key, ok in
-                         (("torch", self.torch_cuda), ("ort", self.ort_cuda)) if ok],
+                         (("torch", self.torch_cuda), ("rtx", bool(self.rtx_cards)), ("ort", self.ort_cuda)) if ok],
                          sharedRuntimes=list(self.runtimes) if capacity else [])
             if self.ov_cards:
                 extra.update(openvinoDevices=self.ov_cards)

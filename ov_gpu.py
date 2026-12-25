@@ -308,6 +308,188 @@ def expand_pitch_gru(model, ov):
     return True
 
 
+def integrated(core, device):
+    if not device.startswith("GPU."):
+        return False
+    try:
+        return str(core.get_property(device, "DEVICE_TYPE")).split(".")[-1] == "INTEGRATED"
+    except (RuntimeError, AttributeError, TypeError, ValueError):
+        return False
+
+
+def low_cpu_options(core, device):
+    cfg = dict(PERFORMANCE_HINT="LATENCY", INFERENCE_PRECISION_HINT="f16")
+    props = core.get_property(device, "SUPPORTED_PROPERTIES")
+    for key in ("GPU_QUEUE_THROTTLE", "GPU_HOST_TASK_PRIORITY"):
+        if key in props:
+            cfg[key] = "LOW"
+    return cfg
+
+
+def pack_source(model, ov):
+    """Evaluate a two-stride excitation kernel as adjacent rows of a matrix."""
+    import numpy as np
+
+    ops = ov.opset13
+    count = 0
+    for node in model.get_ordered_ops():
+        if node.get_type_name() != "Convolution" or not node.friendly_name.startswith("/dec/noise_convs."):
+            continue
+        x, w = node.input_values()
+        attr = node.get_attributes()
+        if (attr["strides"] not in ([40], [4], [2]) or attr["dilations"] != [1]
+                or attr["auto_pad"] != "explicit" or x.element_type != ov.Type.f32
+                or w.get_node().get_type_name() != "Constant" or len(w.shape) != 3):
+            continue
+        step = attr["strides"][0]
+        pad = step // 2
+        n = node.output(0).shape[2]
+        if (attr["pads_begin"] != [pad] or attr["pads_end"] != [pad]
+                or tuple(x.shape) != (1, 1, n * step) or tuple(w.shape)[1:] != (1, 2 * step)):
+            continue
+        y = ops.pad(x, [0, 0, pad], [0, 0, pad], "constant", np.float32(0))
+        y = ops.reshape(y, np.array([1, n + 1, step], np.int64), False)
+        pair = [ops.slice(y, *[np.array([v], np.int64) for v in (a, n+a, 1, 1)]) for a in (0, 1)]
+        weights = ops.constant(w.get_node().data[:, 0, :].copy())
+        z = ops.matmul(ops.concat(pair, 2), weights, False, True)
+        z = ops.transpose(z, np.array([0, 2, 1], np.int64))
+        if z.output(0).shape != node.output(0).shape:
+            raise ValueError("Unexpected excitation output shape")
+        node.output(0).replace(z.output(0))
+        count += 1
+    if count:
+        model.validate_nodes_and_infer_types()
+    return count
+
+
+def split_sine(model, ov):
+    """Keep both pitch integrators in FP32. Only the final sine crosses devices."""
+    nodes = [node for node in model.get_ordered_ops() if node.get_type_name() == "Sin"]
+    if len(nodes) != 1 or nodes[0].output(0).element_type != ov.Type.f32:
+        raise ValueError("Expected one FP32 RVC sine source")
+    output = nodes[0].output(0)
+    params = model.get_parameters()
+    pitch = [v for v in params if v.output(0).any_name in ("pitchf", "phase")]
+    if len(pitch) != 2 or list(output.shape) != list(model.input("excitation").shape):
+        raise ValueError("Unsupported RVC excitation")
+    branch = ov.Model([output], pitch).clone()
+    external = ov.opset13.parameter(list(output.shape), ov.Type.f32, name="sine_fp")
+    output.replace(external.output(0))
+    external.output(0).get_tensor().set_names({"sine_fp"})
+    body = ov.Model(model.outputs, [v for v in params if v.output(0).any_name != "phase"] + [external])
+    return branch, body
+
+
+class PhaseProgram:
+    """The compiled graphs are immutable. All tensors belong to one lane."""
+    def __init__(self, oscillator, decoder):
+        self.oscillator = oscillator
+        self.decoder = decoder
+
+    def create_infer_request(self):
+        return PhaseRequest(self)
+
+
+class PhaseRequest:
+    def __init__(self, program):
+        self.source = program.oscillator.create_infer_request()
+        self.decoder = program.decoder.create_infer_request()
+        # CPU writes directly into the host tensor supplied to the GPU plugin.
+        self.source.set_output_tensor(0, self.decoder.get_tensor("sine_fp"))
+
+    def infer(self, feed, **kwargs):
+        self.source.infer({k: feed[k] for k in ("pitchf", "phase")}, share_inputs=True, share_outputs=True)
+        return self.decoder.infer({k: v for k, v in feed.items() if k != "phase"}, **kwargs)
+
+
+def mobile_stage(runtime, core, name, path, frames, device, tail, width, key):
+    import openvino as ov
+    if __package__:
+        from . import front_graph, ov_history
+    else:
+        import front_graph, ov_history
+
+    cfg = low_cpu_options(core, device)
+    target = "GPU" if single_alias(core) else device
+    info = dict(device=device, stateless=True, runtime="openvino", options=cfg, version=ov.get_version(),
+                integrated=True, rewrites=0)
+
+    def compile_graph(graph, label):
+        compiled, _ = compile_cached(core, graph, target, cfg, ("igpu-1", key, label), ov.get_version())
+        actual = list(compiled.get_property("EXECUTION_DEVICES"))
+        if actual != [device] and not (target == "GPU" and actual == ["GPU"]):
+            raise ValueError("Unexpected OpenVINO device")
+        return compiled
+
+    if name == "vec":
+        units = (frames // 3 + 3680) // 320
+        widths = front_graph.history_widths(units, width)
+
+        def build(refresh, resident=False):
+            weights, _ = front_graph.read("vec", path)
+            obj = front_graph._content(weights, frames=units, refresh=refresh, split_history=True)
+            model = core.read_model(model=obj.SerializeToString(), weights=b"")
+            if resident:
+                model = ov_history.resident_graph(model, units, width, 20 if units == 175 else 10, ov)
+                return compile_graph(model, ("resident", width, refresh))
+            return compile_graph(model, refresh)
+
+        from dataclasses import replace
+        seed = build(0)
+        program = ov_history.quiet_start(ov_history.Program(seed, None, units, widths), None)
+        try:
+            update = build(width, True)
+            onset = build(64, True) if width < 64 else None
+            remote = replace(program, update=update, onset=onset, context=core.get_default_context(target))
+            # Verify bindings before publishing a graph to the shared pool.
+            remote.create_infer_request()
+            program = remote
+        except (ValueError, RuntimeError, AttributeError, TypeError, MemoryError) as exc:
+            info["residentFallback"] = type(exc).__name__
+            program = replace(program, update=build(width), onset=build(64) if width < 64 else None)
+        info.update(historyRing=True, residentHistory=program.context is not None,
+                    refreshFrames=width, onsetFrames=64,
+                    inputs={"audio": [1, frames // 3 + 3680]})
+        return program, info
+
+    if name == "f0":
+        graph, inputs, _ = runtime.read_model(core, name, runtime.graph_path(name, path), frames)
+        count = runtime._quantize_deep_pitch(graph, ov)
+        # All three mixed iGPU presets use exactly the same calibrated PT graph.
+        # Keep per-preset fallback keys separate, but reuse the native binary.
+        key = (*runtime._graph_key(name, device, path, frames, "h"), "igpu", "deep")
+        compiled = compile_graph(graph, "deep")
+        kernels = [n.get_rt_info() for n in compiled.get_runtime_model().get_ordered_ops()]
+        if not any("i8" in d["primitiveType"].value.lower() for d in kernels if "primitiveType" in d):
+            raise ValueError("No INT8 GPU kernel")
+        info.update(inputs=inputs, deepInt8=count, rewrites=count)
+        return compiled, info
+
+    cuts = (20, 25, 25, 25)
+    source = runtime._tail_graph(path, frames, tail, crop_stages=True, precise_cuts=cuts)
+    graph, inputs, rewrites = runtime.read_model(core, name, source, frames)
+    if not runtime._stateless(graph):
+        raise ValueError("Stateful decoder")
+    rewrites += prepare_decoder(graph, ov)
+    tiled = tile_phase(graph, ov)
+    if not runtime._polyphase_decoder(graph, ov):
+        raise ValueError("Unsupported integrated upsampling")
+    if width == "packed":
+        info["packedSource"] = pack_source(graph, ov)
+        rewrites += info["packedSource"]
+    branch, body = split_sine(graph, ov)
+    osc = core.compile_model(branch, "CPU", dict(INFERENCE_NUM_THREADS=1, NUM_STREAMS=1,
+                             INFERENCE_PRECISION_HINT="f32", ENABLE_CPU_PINNING=False))
+    program = PhaseProgram(osc, compile_graph(body, width))
+    info.update(inputs=inputs, rewrites=rewrites + 5 + int(tiled), waveformFrames=tail,
+                phaseDevice="CPU", phaseThreads=1, polyphase=True)
+    if b"vc_residual_0_0_start" in source:
+        info["preciseCuts"] = cuts
+    if tiled:
+        info["phaseTile"] = 160
+    return program, info
+
+
 if __name__ == "__main__":
     import argparse
 

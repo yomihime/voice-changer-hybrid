@@ -10,6 +10,11 @@ from model_converter.rvc.stream_graph import prepare_stream_graph as prepare
 
 def checkpoint(source, destination):
     """Run only in the separate export interpreter, without loading the Worker."""
+    import os
+    if os.environ.get("VC_HYBRID_VARIANT") == "rtx-only":
+        from model_converter.rvc.portable import export
+        export(source, destination)
+        return
     import tempfile
 
     from model_converter.rvc.codec import convert_onnx, inspect_onnx

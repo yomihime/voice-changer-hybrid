@@ -556,6 +556,18 @@ class SharedWorker(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(policy.permits(base, "mix-n0-c-n"))
                 self.assertTrue(all(("n" in tokens) == allowed for tokens in policy._options.values()))
 
+    def test_cpu_default_respects_explicit_choices(self):
+        from hybrid.policy import Policy
+        with patch.dict(os.environ, VC_HYBRID_POLICY="111", VC_HYBRID_CPU_DEFAULT="g",
+                        VC_HYBRID_WARM_PROFILES="cpu,ort"):
+            policy = Policy("cpu")
+            self.assertEqual(policy.initial, "mix-c-c-c-qg")
+            self.assertEqual(policy.warm, ("mix-c-c-c-qg", "mix-o-o-o-qg"))
+            self.assertEqual(policy.cpu_default("mix-c-c-c-qe"), "mix-c-c-c-qe")
+            self.assertEqual(policy.cpu_default("cuda-all"), "cuda-all")
+            self.assertEqual(policy.cpu_default("cpu-compact"), "mix-o-o-c-qg")
+            self.assertTrue(policy.permits_slot(policy.initial))
+
     def test_policy_cpu_only_and_fail_closed(self):
         from hybrid.policy import Policy
         with patch.dict(os.environ, VC_HYBRID_POLICY="111"):

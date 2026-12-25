@@ -88,6 +88,62 @@ def _standard_residuals(decoder):
     return True
 
 
+def _polyphase_bank(decoder):
+    """Pack immutable 48 kHz transposed convolutions with kernel = 2 × stride for HIP."""
+    if not _standard_residuals(decoder):
+        return None
+    bank = []
+    for up, step in zip(decoder.ups, (12, 10, 2, 2), strict=True):
+        if (not isinstance(up, torch.nn.ConvTranspose1d) or up.kernel_size != (2 * step,)
+                or up.stride != (step,) or up.padding != (step // 2,) or up.dilation != (1,)
+                or up.output_padding != (0,) or up.groups != 1 or up.bias is None):
+            return None
+        w = up.weight.detach().reshape(up.in_channels, up.out_channels, 2, step)
+        # F.linear consumes [left channels, right channels] for each position.
+        packed = w.permute(3, 1, 2, 0).flip(2).reshape(step * up.out_channels, -1).contiguous()
+        bank.append((packed, up.bias.detach().repeat(step), step))
+    return tuple(bank)
+
+
+def _polyphase_up(x, packed):
+    weight, bias, step = packed
+    length = x.shape[-1]
+    adjacent = torch.cat((F.pad(x, (1, 0)), F.pad(x, (0, 1))), dim=1)
+    y = F.linear(adjacent.transpose(1, 2), weight, bias)
+    y = y.reshape(x.shape[0], (length + 1) * step, -1)
+    return y[:, step // 2:step // 2 + length * step].transpose(1, 2)
+
+
+def _hip_synthesis(decoder, bank, latent, wave, g):
+    from model_converter.rvc.models import LRELU_SLOPE
+
+    x = decoder.conv_pre(latent) + decoder.cond(g)
+    for stage, packed in enumerate(bank):
+        x = _polyphase_up(F.leaky_relu(x, LRELU_SLOPE), packed)
+        source = decoder.noise_convs[stage](wave)
+        x = x[..., :source.shape[-1]] + source
+        values = []
+        for branch in range(3):
+            index = 3 * stage + branch
+            block = decoder.resblocks[index]
+            z = x
+            for depth, pair in enumerate(zip(block.convs1, block.convs2)):
+                h = z
+                for j, layer in enumerate(pair):
+                    activation = F.leaky_relu(h, LRELU_SLOPE)
+                    # Keep the sensitive 7-tap branch and first 11-tap pair
+                    # out of autocast. Never downcast the residual sum.
+                    if 60 <= 6 * index + 2 * depth + j < 68:
+                        with torch.autocast("cuda", enabled=False):
+                            h = layer(activation.float())
+                    else:
+                        h = layer(activation)
+                z = z + h
+            values.append(z)
+        x = (values[0] + values[1] + values[2]) / 3
+    return torch.tanh(decoder.conv_post(F.leaky_relu(x)))
+
+
 def _unfold_residuals(decoder):
     """Strict FP32: retain each kernel width and use a single im2col buffer per op."""
     from model_converter.rvc.models import LRELU_SLOPE
@@ -189,6 +245,10 @@ def _decoder(path, device, level, tail, previous=None, *, cuda_graph=False, stri
     hop = meta["samplingRate"] // 100
     waveform_tf32 = bool(waveform_tf32 and cuda_graph and strict and not level
                          and meta["f0"] and residuals is None)
+    poly = None
+    if (torch.version.hip and meta["f0"] and hop == 480 and level == "d"
+            and os.environ.get("VC_HYBRID_EXPERIMENTAL_DECODER") == "1"):
+        poly = _polyphase_bank(net.dec)
     ports = {"feats", "p_len", "sid"}
     if meta["f0"]:
         ports.update(("pitch", "pitchf", "noise", "excitation", "phase"))
@@ -213,7 +273,9 @@ def _decoder(path, device, level, tail, previous=None, *, cuda_graph=False, stri
                 out = net.dec(latent, g=g)
             else:
                 wave = source[:, :, -tail*hop:] if tail else source
-                if waveform_tf32:
+                if poly:
+                    out = _hip_synthesis(net.dec, poly, latent, wave, g)
+                elif waveform_tf32:
                     # Only executed during warm-up and capture under _capture_lock.
                     # Matrix products, the encoder, flow and oscillator stay strict.
                     saved = torch.backends.cudnn.allow_tf32
@@ -227,6 +289,7 @@ def _decoder(path, device, level, tail, previous=None, *, cuda_graph=False, stri
                 else:
                     out = net.dec.synthesize(latent, wave, g, residual_stage=residuals)
         return out[0, 0].clamp(-1, 1)
+    run.polyphase = bool(poly)
     run.waveform_tf32 = waveform_tf32
     run.grouped = bank is not None
     run.unfold = residuals is not None and bank is None
@@ -536,6 +599,8 @@ def load_stage(runtime, name, path, frames, level, waveform_frames=None, *, back
             run.front = fn
             info["reusedWeights"] = previous is not None
         else:
+            if getattr(fn, "polyphase", False):
+                info.update(polyphase=True, protectedResiduals=8)
             run.voice = fn.voice
             info["reusedWeights"] = fn.reused_weights
             if fn.flow_frames and fn.flow_frames < info["inputs"]["feats"][1]:

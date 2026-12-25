@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
 from urllib.parse import parse_qs
 from uuid import uuid4
 
@@ -105,7 +106,8 @@ class Stream:
                             pin = self.pool.decoder(int(setting[1]), self)
                             if pin is None:
                                 return error("shared_cold")
-                            self.runtime.update(*setting)
+                            with closing(pin) if self.runtime.effective == "rtx" and pin is not True else nullcontext():
+                                self.runtime.update(*setting)
                     else:
                         self.runtime.update(*setting)
                 except (ValueError, KeyError, OSError, RecursionError):
@@ -385,7 +387,10 @@ class Transport(Stream):
             except Exception as exc:
                 print(f"Hybrid warm slot {slot} unavailable ({type(exc).__name__})", file=sys.stderr)
                 continue
-            base.warmed[slot] = candidate.engine.decoder()
+            if base.effective == "rtx":
+                base.warmed[slot], candidate.engine = candidate.engine, None
+            else:
+                base.warmed[slot] = candidate.engine.decoder()
             candidate.close()
         base.publish()
 
@@ -396,6 +401,8 @@ class Transport(Stream):
         if (base.policy.enabled or base.parallel in ("threads", "serial")) and slot != base.slot:
             if slot in base.slots and any(s is not caller for s in self.lanes.copy().values()):
                 voice = base.slots[slot]
+                if base.effective == "rtx" and voice.needs_export:
+                    return None
                 if base.effective == "torch" and not voice.checkpoint:
                     return None
                 if (base.effective == "torch" and getattr(base.engine.runtime, "rtx_model", None) is not None
@@ -543,7 +550,8 @@ class Transport(Stream):
                         if mode == "streams" and int(lane) and any(
                                 peer.epoch or peer.runtime.count for peer in self.lanes.values()):
                             return error("shared_cold")
-                        child = base.fork(slot, lane=int(lane), preference=pref)
+                        with closing(pin) if base.effective == "rtx" and pin is not True else nullcontext():
+                            child = base.fork(slot, lane=int(lane), preference=pref)
                         child.route_id = route_id
                         child.preference = pref
                         child.publish()

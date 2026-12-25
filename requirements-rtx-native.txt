@@ -1,0 +1,8 @@
+# Windows x64, CPython 3.12, standalone streaming core only
+ml_dtypes==0.7.0 --hash=sha256:0b1d09c91aaa6f38052521d5377cecb1523f50d4aee7783183a955a6544b8ad6
+numpy==2.5.5 --hash=sha256:919eb420662b0b4ba34889df503f3d5329775b0c1d5f7e5f5af4fba8315b1e30
+onnx==1.22.0 --hash=sha256:72ccebab3bac07215c204ce8848d42e78eaaa666badbf72d25cd359b9f269e3a
+protobuf==7.37.0 --hash=sha256:ede61b5c93df06bbb412067ea5b07cd150e1eddafe368a4434186947a4ae4522
+tensorrt_rtx_cu13_bindings==1.8.2.18 --hash=sha256:0281834a3f26b9b66ed205468c8a70a0c1c1cb6baa09966208f3dbd6e117133c
+tensorrt_rtx_cu13_libs==1.8.2.18 --hash=sha256:a098f3b91b182c9b8871d2d1e3f5ca4fb54f886234fa0501126df8958a3108c3
+typing_extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
