@@ -368,4 +368,4 @@ python -m hybrid.ov_gpu --clear-cache
 python build.py dist/hybrid-local --host E:\src\voice-changer
 ```
 
-`VERSION` → `rvc-hybrid-engine-1.19.0-windows-x64-cpu.zip` + `SHA256SUMS`
+[`VERSION`](VERSION) → `rvc-hybrid-engine-<version>-windows-x64-cpu.zip` + `SHA256SUMS`
