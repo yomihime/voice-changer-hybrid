@@ -103,6 +103,9 @@ class Standalone(TestCase):
         device = parent.pool.device
         child = parent.fork()
         other = child.fork("b.onnx")
+        self.assertIsNot(parent.route.paths, child.route.paths)
+        self.assertEqual(parent.route.paths, child.route.paths)
+        self.assertIsNot(child.route.paths, other.route.paths)
         self.assertIs(parent.stages["rvc"], child.stages["rvc"])
         self.assertIsNot(parent.stages["rvc"], other.stages["rvc"])
         for name in ("vec", "f0"):

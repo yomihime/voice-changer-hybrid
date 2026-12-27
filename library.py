@@ -153,7 +153,9 @@ class Library(ModelLibrary):
         if not model.isONNX:
             return asdict(model)
         kind = EnumInferenceTypes.pyTorchRVCv2 if model.f0 else EnumInferenceTypes.pyTorchRVCv2Nono
-        grid = {"hybridGrid": 1} if os.environ.get("VC_HYBRID_VARIANT") == "rtx-only" and model.samplingRate != 48000 else {}
+        native = model.f0 and (model.samplingRate == 40000 or
+                               (model.samplingRate == 32000 and os.environ.get("VC_HYBRID_VARIANT") == "rtx-only"))
+        grid = {"hybridGrid": 1} if native else {}
         return {**asdict(model), **grid, "hybridFile": model.modelFile, "modelFile": source.name,
                 "isONNX": False, "modelType": kind.value,
                 "precision": "auto", "version": "v2"}

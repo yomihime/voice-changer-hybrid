@@ -58,6 +58,73 @@ def types(data):
     return {v.name: v.type.tensor_type.elem_type for v in values}
 
 
+def synthesis_graph(frames, hop, rng):
+    """Tiny generator retaining the exporter's shape and alignment operations."""
+    node = helper.make_node
+    nodes, weights = [], []
+    def literal(key, number):
+        nodes.append(node("Constant", [], [key], value=numpy_helper.from_array(np.array(number, np.int64))))
+        return key
+
+    def weight(key, width):
+        data = rng.standard_normal((1, 1, width), dtype=np.float32) / width
+        weights.append(numpy_helper.from_array(data, key))
+        return key
+
+    latent, noise = "/Mul_3_output_0", "/dec/Transpose_output_0"
+    x = latent if hop == 480 else "pre"
+    for i, (stride, down) in enumerate(zip((hop // 40, 10, 2, 2), (40, 4, 2, 1))):
+        up = f"/dec/ups.{i}/ConvTranspose"
+        side = f"/dec/noise_convs.{i}/Conv"
+        clip = "/dec/Slice" + (f"_{i}" if i else "")
+        a, b, c = [key + "_output_0" for key in (up, side, clip)]
+        width = 2 * down if down > 1 else 1
+        kernel = 16 if hop == 400 and i < 2 else stride * 2
+        nodes.extend([
+            node("ConvTranspose", [x, weight(up, kernel)], [a], name=up, strides=[stride],
+                 pads=[(kernel-stride)//2]*2, kernel_shape=[kernel], dilations=[1]),
+            node("Conv", [noise, weight(side, width)], [b], name=side, strides=[down],
+                 pads=[down//2]*2, kernel_shape=[width], dilations=[1]),
+            node("Shape", [b], [side+"_shape"]),
+            node("Gather", [side+"_shape", literal(side+"_idx", 2)], [side+"_end"])])
+        args = [a]
+        for key, value in (("start", 0), ("end", None), ("axis", 2), ("step", 1)):
+            item = side+"_end" if value is None else literal(clip+key, value)
+            args.append(item+"_arg")
+            nodes.append(node("Unsqueeze", [item, literal(item+"_axes", [0])], [args[-1]]))
+        x = f"x{i}"
+        nodes.extend([node("Slice", args, [c], name=clip),
+                      node("Add", [c, b], [x], name=f"/dec/Add_{1+3*i}")])
+    nodes.extend([node("Gather", [x, literal("zero", 0)], ["flat"]),
+                  node("Gather", ["flat", "zero"], ["audio"])])
+    if hop == 400:
+        m = decoder()
+        m.ir_version = 9
+        m.metadata_props.add(key="metadata", value='{"samplingRate":40000}')
+        g = m.graph
+        del g.node[-1]
+        for port in g.input:
+            shape = {"feats": [1, frames, 1], "pitchf": [1, 1, frames*hop]}.get(port.name, [1])
+            port.CopyFrom(helper.make_tensor_value_info(port.name, T.FLOAT, shape))
+        g.node.extend([node("Transpose", ["feats"], [latent], perm=[0, 2, 1]),
+                       node("Identity", ["sin"], ["vc_excitation_grid"]),
+                       node("Identity", ["vc_excitation_grid"], [noise]),
+                       node("Conv", [latent, weight("pre_w", 7)], ["pre"], name="/dec/conv_pre/Conv",
+                            kernel_shape=[7], pads=[3, 3], strides=[1])])
+        g.node.extend(nodes)
+        g.initializer.extend(weights)
+        g.output[0].CopyFrom(helper.make_tensor_value_info("audio", T.FLOAT, [frames*hop]))
+    else:
+        graph = helper.make_graph(nodes, "tail", [
+            helper.make_tensor_value_info(k, T.FLOAT, [1, 1, n])
+            for k, n in ((latent, frames), (noise, frames*hop))],
+            [helper.make_tensor_value_info("audio", T.FLOAT, [frames*hop])], weights)
+        m = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
+    inputs = {p.name: rng.standard_normal([d.dim_value for d in p.type.tensor_type.shape.dim],
+                                          dtype=np.float32) for p in m.graph.input}
+    return m, inputs
+
+
 class PrecisionTest(unittest.TestCase):
     def test_rtx_half_convolutions_keep_phase_and_residuals_in_float(self):
         from hybrid.precision import rtx_decoder
@@ -93,50 +160,10 @@ class PrecisionTest(unittest.TestCase):
         from hybrid import rtx
         from hybrid.precision import fused_tail
 
-        node = helper.make_node
         rng = np.random.default_rng(42)
         for frames, mode, start in ((60, "d", 26), (40, "g", 6)):
-            nodes, weights = [], []
-            def literal(key, number):
-                nodes.append(node("Constant", [], [key], value=numpy_helper.from_array(np.array(number, np.int64))))
-                return key
+            m, inputs = synthesis_graph(frames, 480, rng)
 
-            def weight(key, width):
-                data = rng.standard_normal((1, 1, width), dtype=np.float32) / width
-                weights.append(numpy_helper.from_array(data, key))
-                return key
-
-            latent, noise = "/Mul_3_output_0", "/dec/Transpose_output_0"
-            x = latent
-            for i, (stride, down) in enumerate(zip((12, 10, 2, 2), (40, 4, 2, 1))):
-                up = f"/dec/ups.{i}/ConvTranspose"
-                side = f"/dec/noise_convs.{i}/Conv"
-                clip = "/dec/Slice" + (f"_{i}" if i else "")
-                a, b, c = [key + "_output_0" for key in (up, side, clip)]
-                width = 2 * down if down > 1 else 1
-                nodes.extend([
-                    node("ConvTranspose", [x, weight(up, stride*2)], [a], name=up, strides=[stride],
-                         pads=[stride//2]*2, kernel_shape=[stride*2], dilations=[1]),
-                    node("Conv", [noise, weight(side, width)], [b], name=side, strides=[down],
-                         pads=[down//2]*2, kernel_shape=[width], dilations=[1]),
-                    node("Shape", [b], [side+"_shape"]),
-                    node("Gather", [side+"_shape", literal(side+"_idx", 2)], [side+"_end"])])
-                args = [a]
-                for key, value in (("start", 0), ("end", None), ("axis", 2), ("step", 1)):
-                    item = side+"_end" if value is None else literal(clip+key, value)
-                    args.append(item+"_arg")
-                    nodes.append(node("Unsqueeze", [item, literal(item+"_axes", [0])], [args[-1]]))
-                x = f"x{i}"
-                nodes.extend([node("Slice", args, [c], name=clip),
-                              node("Add", [c, b], [x], name=f"/dec/Add_{1+3*i}")])
-            nodes.append(node("Flatten", [x], ["flat"]))
-            nodes.append(node("Gather", ["flat", literal("zero", 0)], ["audio"]))
-            inputs = {key: rng.standard_normal((1, 1, size), dtype=np.float32)
-                      for key, size in ((latent, frames), (noise, frames*480))}
-            graph = helper.make_graph(nodes, "tail", [helper.make_tensor_value_info(k, T.FLOAT, v.shape)
-                                                       for k, v in inputs.items()],
-                                      [helper.make_tensor_value_info("audio", T.FLOAT, [frames*480])], weights)
-            m = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
             def run(data):
                 return ort.InferenceSession(data, providers=["CPUExecutionProvider"]).run(None, inputs)[0]
             with patch.dict("os.environ", clear=True):
@@ -148,6 +175,60 @@ class PrecisionTest(unittest.TestCase):
             first.attribute[0].t.CopyFrom(numpy_helper.from_array(np.array(1, np.int64)))
             with self.assertRaisesRegex(ValueError, "slice"):
                 fused_tail(m.SerializeToString(), frames, cuts)
+
+    @unittest.skipUnless(find_spec("onnxruntime"), "ORT not installed")
+    def test_40k_protects_resampled_rms_and_fast_tail(self):
+        import onnxruntime as ort
+        from hybrid.stream import decoder_pcm, match_level
+
+        rng = np.random.default_rng(375)
+        cfg = ort.SessionOptions()
+        cfg.intra_op_num_threads = 1
+        for total, block, fast in ((60, 20, True), (60, 20, False), (90, 4, False),
+                                   (120, 40, False), (316, 20, False), (184, 100, False)):
+            m, feeds = synthesis_graph(total, 400, rng)
+            tail = block + (20 if fast else 40)
+            src = m.SerializeToString()
+            full = waveform_tail(src, tail, fast=fast)
+            cut = waveform_tail(src, tail, fast=fast, crop_stages=True)
+            self.assertIn(b"vc_residual_0_0_start", cut)
+            self.assertEqual(b"/Mul_3_output_0_tail" in cut, total > block + 40)
+            def render(data):
+                session = ort.InferenceSession(data, cfg, providers=["CPUExecutionProvider"])
+                pcm = session.run(None, feeds)[0]
+                self.assertEqual(pcm.shape, (tail * 400,))
+                return decoder_pcm(pcm, tail)
+            original, result = render(full), render(cut)
+            dry = rng.normal(0, .1, len(result)).astype(np.float32)
+            for responsive in (False, True):
+                start = len(result) - block * 480 - 112 * 48
+                a, b = (match_level(x, dry, .5, responsive=responsive, start=start)
+                        for x in (original, result))
+                np.testing.assert_allclose(a, b, atol=1e-6)
+
+    def test_40k_unknown_alignment_and_short_history_keep_pcm_only_tail(self):
+        m, _ = synthesis_graph(100, 400, np.random.default_rng(1))
+        src = m.SerializeToString()
+        self.assertNotIn(b"vc_residual_0_0_start", waveform_tail(src, 40, crop_stages=True))
+        for change in ("origin", "width", "consumer", "margin", "rate"):
+            broken = onnx.load_from_string(src)
+            names = {n.name: n for n in broken.graph.node}
+            if change == "origin":
+                item = next(n for n in broken.graph.node if n.output[0] == "/dec/Slice_1start")
+                item.attribute[0].t.CopyFrom(numpy_helper.from_array(np.int64(1)))
+            elif change == "width":
+                up = names["/dec/ups.1/ConvTranspose"]
+                next(a for a in up.attribute if a.name == "kernel_shape").ints[0] = 20
+            elif change == "consumer":
+                broken.graph.node.append(helper.make_node("Identity", ["/Mul_3_output_0"], ["unexpected"]))
+            elif change == "margin":
+                pre = names["/dec/conv_pre/Conv"]
+                next(a for a in pre.attribute if a.name == "pads").ints[:] = [24, 24]
+                pre.attribute.append(helper.make_attribute("dilations", [8]))
+            else:
+                broken.metadata_props[0].value = '{"samplingRate":32000}'
+            data = broken.SerializeToString()
+            self.assertEqual(waveform_tail(data, 60, crop_stages=True), waveform_tail(data, 60), change)
 
     @unittest.skipUnless(find_spec("onnxruntime"), "ORT not installed")
     def test_tail_slices_both_branches_after_full_phase(self):

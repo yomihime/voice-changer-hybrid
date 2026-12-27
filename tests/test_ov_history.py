@@ -318,24 +318,32 @@ class RingTests(TestCase):
         import openvino as ov
         ops = ov.opset13
         rng = np.random.default_rng(4)
-        x = ops.parameter([1, 4, 5], np.float32, name="audio")
-        feeds = {"audio": rng.normal(size=x.shape).astype(np.float32)}
-        node = x
-        outputs = []
-        for stride in (12, 10, 2, 2):
-            w = rng.normal(0, 0.2, size=(4, 4, stride * 2)).astype(np.float32)
-            pad = [stride // 2]
-            node = ops.convolution_backprop_data(node, w, [stride], pads_begin=pad, pads_end=pad, dilations=[1])
-            outputs.append(node)
-        self.assertFalse(runtime._polyphase_decoder(ov.Model(outputs[:1], [x]), ov))
-        graph = ov.Model(outputs, [x])
         core = ov.Core()
         cfg = {"INFERENCE_PRECISION_HINT": "f32", "INFERENCE_NUM_THREADS": 2}
-        reference = core.compile_model(graph, "CPU", cfg)(feeds)
-        self.assertTrue(runtime._polyphase_decoder(graph, ov))
-        actual = core.compile_model(graph, "CPU", cfg)(feeds)
-        for i in range(4):
-            np.testing.assert_allclose(actual[i], reference[i], atol=1e-5, rtol=1e-5)
+        for first, second, length in ((12, 20, 5), (10, 16, 1), (10, 16, 17), (10, 20, 3)):
+            with self.subTest(first=first, second=second, length=length):
+                x = ops.parameter([1, 4, length], np.float32, name="audio")
+                feeds = {"audio": rng.normal(size=x.shape).astype(np.float32)}
+                node = x
+                outputs = []
+                for stride, kernel in ((first, 16 if first == 10 else 24), (10, second), (2, 4), (2, 4)):
+                    w = rng.normal(0, 0.2, size=(4, 4, kernel)).astype(np.float32)
+                    pad = [(kernel - stride) // 2]
+                    node = ops.convolution_backprop_data(node, w, [stride], pads_begin=pad,
+                                                         pads_end=pad, dilations=[1])
+                    outputs.append(node)
+                self.assertFalse(runtime._polyphase_decoder(ov.Model(outputs[:1], [x]), ov))
+                graph = ov.Model(outputs, [x])
+                if first == 10 and second == 20:
+                    self.assertFalse(runtime._polyphase_decoder(graph, ov))
+                    self.assertEqual(sum(n.get_type_name() == "ConvolutionBackpropData"
+                                         for n in graph.get_ordered_ops()), 4)
+                    continue
+                reference = core.compile_model(graph, "CPU", cfg)(feeds)
+                self.assertTrue(runtime._polyphase_decoder(graph, ov))
+                actual = core.compile_model(graph, "CPU", cfg)(feeds)
+                for i in range(4):
+                    np.testing.assert_allclose(actual[i], reference[i], atol=1e-5, rtol=1e-5)
 
     def test_wide_block_history_uses_twenty_frames(self):
         req = ov_history.Program(Mock(), Mock(), 175, (32,) * 26).create_infer_request()
@@ -396,6 +404,9 @@ class RingTests(TestCase):
         self.assertTrue(rt._compact_content("vec", pt, 147840))
         self.assertFalse(rt._compact_content("vec", pt, 483840))
         self.assertFalse(rt._compact_content("vec", Path("custom.pt"), 147840))
+        with patch.dict(os.environ, VC_HYBRID_OV_CPU_PLAN="floatdecoder"):
+            self.assertTrue(rt._compact_content("vec", pt, 147840))
+            self.assertTrue(rt._deep_pitch("f0", Path("rmvpe.pt"), 11520))
         with patch.dict(os.environ, VC_HYBRID_OV_CPU_PLAN="floatcontent"):
             self.assertFalse(rt._compact_content("vec", pt, 147840))
             self.assertTrue(rt._deep_pitch("f0", Path("rmvpe.pt"), 11520))

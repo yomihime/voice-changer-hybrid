@@ -82,6 +82,41 @@ class SharedWorker(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.app.close)
         self.a, self.b = identity(0, 2), identity(1, 3)
 
+    async def test_weights_have_separate_routes_and_never_replace_a_live_session(self):
+        catalog = {"vec": ["full", "v384"], "f0": ["full", "w256"]}
+        for name in ("hubert_base.pt", "contentvec_384.pth", "rmvpe.pt", "rmvpe_256.pth"):
+            (self.data / name).write_bytes(b"fixture")
+        self.app.close()
+        with patch.dict(os.environ, VC_HYBRID_POLICY="111", VC_HYBRID_RUNTIMES="ov"), \
+                patch.object(runtime.front_selection, "installed", return_value=catalog), \
+                patch.object(runtime, "graph_path", side_effect=lambda name, path: path):
+            for first, second in (("full.full", "v384.w256"), ("v384.w256", "full.full")):
+                root = Runtime(self.data, self.data, "cpu", 3, Engine, Options)
+                self.app = Transport(root, "secret")
+                self.addCleanup(self.app.close)
+                def choice(name):
+                    return {"x-vcc-weights": name} if name != "full.full" else {}
+
+                await self.request(OPEN, self.a, **choice(first))
+                await self.request(OPEN, self.b, **choice(second))
+                a, b = (self.app.lanes[str(i)].runtime for i in range(2))
+                self.assertEqual([r.info["pipelineInfo"]["inference"]["weights"] for r in (a, b)], [first, second])
+                self.assertEqual(root.weights, "full.full")
+                for name in ("vec", "f0"):
+                    self.assertNotEqual(a.engine.runtime.paths[name], b.engine.runtime.paths[name])
+                    self.assertIsNot(a.engine.runtime._graphs[name], b.engine.runtime._graphs[name])
+                await self.request(RESET, self.a)
+                cold = await self.request(OPEN, identity(2, 4), expect=409, **choice("v384.full"))
+                self.assertEqual(cold["error"]["code"], "shared_cold")
+                bad = await self.request(OPEN, identity(2, 5), expect=409, **choice("full.core32"))
+                self.assertEqual(bad["error"]["code"], "shared_profile")
+                await self.request(OPEN, identity(2, 6), expect=403, extra=[(b"x-vcc-weights", b"full.full")],
+                                   **choice("v384.w256"))
+                self.assertEqual((a.weights, b.weights), (first, second))
+                await self.request(CLOSE, self.a)
+                await self.request(CLOSE, self.b)
+                self.app.close()
+
     def test_context_warmup_and_independent_fades(self):
         self.base.update("extraConvertSize", "15360")
         self.assertEqual(self.base.info["extraConvertSize"], 15360)

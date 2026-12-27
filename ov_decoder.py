@@ -168,7 +168,7 @@ def _limits(key, folder, calibrate, count=54):
 def prepare(core, model, source, ov, cfg, folder, *, channel_tail=False):
     ports = {"feats", "p_len", "sid", "pitchf", "pitch", "noise", "excitation", "phase"}
     if not isinstance(source, bytes) or {p.any_name for p in model.inputs} != ports:
-        raise ValueError("Expected a 48 kHz RVC graph with external sources")
+        raise ValueError("Expected an RVC graph with external sources")
     layers = _decoder_layers(model, ov, count=72 if channel_tail else 54)
     # Hash the already-cropped in-memory graph, including its actual weights.
     version = b"rvc-cpu-channel-v1:" if channel_tail else b"rvc-cpu-v1:"

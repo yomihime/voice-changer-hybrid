@@ -148,7 +148,7 @@ def probe(runtime, stage=None, model=None, frames=9600, tier=None):
 
     start = perf_counter()
     if stage:
-        if not use_hip() and stage in ("vec", "f0") and Path(model).suffix.lower() == ".pt":
+        if not use_hip() and stage in ("vec", "f0") and Path(model).suffix.lower() in (".pt", ".pth"):
             model = runtime.graph_path(stage, model)
         if tier:
             frames, tail = runtime.tier_shape(stage, frames, tier)

@@ -12,6 +12,28 @@ from hybrid.transport import Transport
 
 
 class TensorRtx(unittest.TestCase):
+    def test_runtime_choices_use_the_slot_and_installed_rtx_route(self):
+        from hybrid.hybrid_worker import Runtime
+
+        options = SimpleNamespace(native_rtx=False, runtimes=("torch", "rtx"))
+        worker = SimpleNamespace(policy=options, export_available=False,
+                                 _key_for=lambda s: s.metadata.get("override_embedder"))
+        voice = SimpleNamespace(checkpoint=Path("voice.pth"), needs_export=False,
+                                metadata={"samplingRate": 40000, "f0": True})
+        self.assertEqual(Runtime.runtime_choices(worker, voice), ["torch", "rtx"])
+        voice.needs_export = True
+        self.assertEqual(Runtime.runtime_choices(worker, voice), ["torch"])
+        worker.export_available = True
+        self.assertEqual(Runtime.runtime_choices(worker, voice), ["torch", "rtx"])
+        voice.metadata["samplingRate"] = 32000
+        self.assertEqual(Runtime.runtime_choices(worker, voice), ["torch"])
+        options.native_rtx, options.runtimes = True, ("rtx",)
+        self.assertEqual(Runtime.runtime_choices(worker, voice), ["rtx"])
+        voice.metadata["samplingRate"] = 40000
+        self.assertEqual(Runtime.runtime_choices(worker, voice), ["rtx"])
+        voice.metadata["f0"] = False
+        self.assertEqual(Runtime.runtime_choices(worker, voice), [])
+
     def test_manual_rtx_is_per_card_and_requires_a_standard_pth(self):
         cards = [dict(id=0, name="RTX", rtx=True), dict(id=1, name="older", rtx=False)]
         with patch.dict(os.environ, dict(VC_HYBRID_POLICY="333", VC_HYBRID_ACCEL="graph",
@@ -29,6 +51,9 @@ class TensorRtx(unittest.TestCase):
             with self.assertRaises(ValueError):
                 options.compatible(voice, "cuda-all", "rtx", embedder="override")
             voice.metadata["samplingRate"] = 40000
+            for name in policy.RTX_PROFILES:
+                self.assertEqual(options.compatible(voice, name, "rtx"), "torch")
+            voice.metadata["samplingRate"] = 32000
             with self.assertRaises(ValueError):
                 options.compatible(voice, "cuda-all", "rtx")
             self.assertEqual(options.compatible(voice, "cuda-all", "torch"), "torch")
@@ -139,12 +164,26 @@ class TensorRtx(unittest.TestCase):
         self.assertFalse(rt._parallel_lanes())
         sibling = Runtime("other.onnx", ".", "cpu")
         vec.lanes.add(sibling)
+        decoder._parallel = None
+        self.assertFalse(rt._parallel_lanes())
+        decoder._parallel = False
+        self.assertFalse(rt._parallel_lanes())
+        decoder._parallel = object()
         self.assertTrue(rt._parallel_lanes())
         decoder.workspace = object()
         self.assertFalse(rt._parallel_lanes())
         decoder.workspace = vec.workspace
         del sibling
         self.assertFalse(rt._parallel_lanes())
+
+    def test_cancelled_live_build_never_retries_in_another_precision(self):
+        from hybrid import rtx_compile
+        args = None, "vec", Path("encoder.onnx"), 147840, 0, None
+        with patch.dict(os.environ, VC_HYBRID_RTX_RESIDENT="1"), \
+                patch.object(rtx, "_load_stage", side_effect=rtx_compile.Unavailable("cancelled")) as load:
+            with self.assertRaises(rtx_compile.Unavailable):
+                rtx.load_stage(*args)
+            load.assert_called_once()
 
     def test_resident_weights_only_for_vec_and_retry_full_graph(self):
         args = None, "vec", Path("encoder.onnx"), 147840, 0, None
@@ -306,6 +345,48 @@ class TensorRtx(unittest.TestCase):
             self.assertNotEqual(key("rvc", 60), original)
             self.assertNotEqual(key("rvc", 60), key("rvc", 44))
             self.assertEqual([key(stage, None) for stage in ("vec", "f0", "rvc")], uncut)
+
+    def test_native_grid_invalidates_only_its_decoder_plan(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "voice.onnx"
+            args = ("1.8", "card", "rvc", 147840, 60, True)
+            previous = rtx._plan_key(*args)
+            path.write_bytes(b"regular model")
+            self.assertEqual(previous, rtx._plan_key(*args, path=path))
+            path.write_bytes(b"x" * 16384 + b'{"samplingRate": 48000}')
+            self.assertEqual(previous, rtx._plan_key(*args, path=path))
+            path.write_bytes(b"x" * 16384 + b'{"samplingRate": 40000}')
+            self.assertNotEqual(previous, rtx._plan_key(*args, path=path))
+            path.write_bytes(b"vc_excitation_grid")
+            self.assertNotEqual(previous, rtx._plan_key(*args, path=path))
+            for name, tail in (("vec", None), ("f0", None), ("rvc", None)):
+                case = ("1.8", "card", name, 147840, tail, False)
+                self.assertEqual(rtx._plan_key(*case), rtx._plan_key(*case, path=path))
+
+    def test_native_fast_tail_keeps_its_margin_at_short_blocks(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, clear=True):
+            path = Path(tmp) / "voice.onnx"
+            path.write_bytes(b'{"samplingRate":40000}')
+            calls = []
+            api = SimpleNamespace(_tail_graph=lambda *a, **k: calls.append((a, k)) or b"graph")
+            args = ("1.8", "card", "rvc", 48 * 480, 36, False, "g")
+            before = rtx._plan_key(*args, path=path)
+            with patch("hybrid.precision.rtx_decoder", side_effect=lambda x: x):
+                rtx.stage_source(api, "rvc", path, 48 * 480, 36, "g")
+                with patch.object(rtx, "_load_stage", side_effect=[ValueError(), ("full", {})]) as load:
+                    stage, info = rtx.load_stage(api, "rvc", path, 48 * 480, 0, 36, "g")
+                    self.assertEqual((stage, info["sampleCropFallback"]), ("full", "ValueError"))
+                    self.assertFalse(load.call_args.kwargs["fused"])
+                rtx.stage_source(api, "rvc", path, 48 * 480, 36, "g", fused=False)
+                os.environ["VC_HYBRID_TRIM_RESIDUALS"] = "0"
+                self.assertNotEqual(before, rtx._plan_key(*args, path=path))
+                rtx.stage_source(api, "rvc", path, 48 * 480, 36, "g")
+            self.assertEqual(calls[0], ((path, 48 * 480, 36), dict(crop_stages=True, fast=True)))
+            self.assertFalse(calls[1][1]["crop_stages"])
+            self.assertFalse(calls[2][1]["crop_stages"])
+            # An old export still needs explicit inputs with no discarded prefix.
+            rtx.stage_source(api, "rvc", path, 20 * 480, None, "a")
+            self.assertEqual(calls[3], ((path, 20 * 480, 28), dict(crop_stages=False, fast=False)))
 
     def test_precise_trim_only_rebuilds_eligible_decoders(self):
         def key(name, tail, level=None):
@@ -638,6 +719,11 @@ class TensorRtx(unittest.TestCase):
                 self.assertTrue(rtx.eligible(config, "auto", slot))
                 for runtime in ("torch", "ort", "ov"):
                     self.assertFalse(rtx.eligible(config, runtime, slot))
+            slot.metadata["samplingRate"] = 32000
+            self.assertFalse(rtx.eligible(config, "auto", slot))
+            slot.metadata["samplingRate"] = 40000
+            self.assertTrue(rtx.eligible(config, "auto", slot))
+            self.assertTrue(rtx.eligible(config, "rtx", slot))
             for key, value in (("VC_HYBRID_PITCH_BATCH", "1"), ("VC_HYBRID_VARIANT", "torch-cuda"),
                                ("VC_HYBRID_PHASE64", "1")):
                 with patch.dict(os.environ, {key: value}):

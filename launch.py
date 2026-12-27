@@ -36,7 +36,7 @@ def main():
     slots = discover(data / "model_dir")
     number = args.slot if args.slot is not None else preferred_slot(data, slots)
     if number not in slots and (args.slot is not None or args.check):
-        p.error(f"No matching RVC v2 F0 48 kHz ONNX slot. Available slots: {sorted(slots)}")
+        p.error(f"No matching RVC v2 slot. Available slots: {sorted(slots)}")
     pretrain = args.pretrain_dir.resolve()
     if number is not None:
         for path in model_paths(slots[number].model, pretrain).values():

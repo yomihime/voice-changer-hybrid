@@ -8,7 +8,7 @@
 
 从 Hybrid 1.20 起，兼容 RTX 搭配标准 32/40/48 kHz、带 F0 的 RVC v2 PTH，单选 **TensorRT-RTX** 就能使用全部五档。想随时切换到 PyTorch CUDA，可以同时勾选两项。RTX 20 系等旧卡请选择兼容的 PyTorch CUDA。
 
-两项都装时，48 kHz、带 F0 的标准 RVC v2 PTH 使用默认嵌入器、开启 CUDA Graph 且关闭音高微批，才会在「自动」下优先使用 TensorRT-RTX。
+两项都装时，带 F0 的标准 40 / 48 kHz RVC v2 PTH 在「自动」下优先使用 TensorRT-RTX。请使用默认嵌入器，开启 CUDA Graph，关闭音高微批。
 
 在**推理设置 → 运行时**选择「自动」「TensorRT-RTX」或「PyTorch CUDA」。不确定时用「自动」就好。手动选定后，如果条件不满足，会提示你重新选择。
 
@@ -21,6 +21,8 @@ Hybrid 的 RVC 优化了显存使用，也减轻了 CPU 和 Intel 核显的计�
 「自动」负责选择运行时。音质档位由你决定，游戏负载升高时也不会自动降档。
 
 <a id="presets"></a>
+
+想试试精简版，可以先在 Server 里[准备需要的权重](WEIGHTS.md#zh)，再到 Client 的「推理设置」里自由组合。切换档位会保留选择。
 
 ## 五档预设怎么选
 

@@ -11,20 +11,21 @@ import threading
 import time
 from uuid import uuid4
 
-# The Host starts this file by absolute path. Resolve the standalone modules
-# from this same trusted package, never from the model directory.
-if not __package__ and os.environ.get("VC_HYBRID_VARIANT") == "rtx-only":
+# Resolve every managed variant from this trusted package. The live
+# transition and the active engine must share a single Timeline class.
+if not __package__ and Path(__file__).resolve().parent.name == "hybrid":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "hybrid"
 
 if __package__:
-    from . import rocm
-    from .policy import parse_mix, rtx_cache_value
+    from . import front_selection, rocm
+    from .policy import NATIVE_RTX_RATES, TORCH_RTX_RATES, parse_mix, rtx_cache_value
     from .stream import BLOCKS, Window, preparation
     from .policy import Policy, RUNTIMES, uses_precision, beatrice_profiles, describe_beatrice
 else:
+    import front_selection
     import rocm
-    from policy import parse_mix, rtx_cache_value
+    from policy import NATIVE_RTX_RATES, TORCH_RTX_RATES, parse_mix, rtx_cache_value
     from stream import BLOCKS, Window, preparation
     from policy import Policy, RUNTIMES, uses_precision, beatrice_profiles, describe_beatrice
 
@@ -79,16 +80,21 @@ class Runtime:
     max_lanes = 5
 
     def __init__(self, data, pretrain, profile, requested, engine_type, options_type, *,
-                 shared_from=None, lane=0, route_base=None, preference="auto"):
+                 shared_from=None, lane=0, route_base=None, preference="auto", weights=None):
         if __package__:
             from . import catalog, library
         else:
-            import catalog, library
+            import catalog
+            import library
         self.catalog = catalog
         self.shared = shared_from is not None
         self.parent = shared_from
         self.root_runtime = (shared_from.root_runtime if shared_from else route_base or self)
         self.policy = self.root_runtime.policy if self.root_runtime is not self else Policy(profile)
+        self.live = None
+        if __package__ and self.policy.enabled:
+            from .seamless import Transition
+            self.live = Transition()
         self.routes = {}
         self.preference = shared_from.preference if self.shared else preference
         self.effective = shared_from.effective if self.shared else ""
@@ -118,6 +124,12 @@ class Runtime:
             self.capabilities["hybridBeatrice"] = True
         self.root = data / "model_dir"
         self.pretrain = pretrain
+        # Installation is locked while the worker runs. Only IDs cross the IPC boundary.
+        self.weight_options = (front_selection.installed(pretrain) if self.root_runtime is self
+                               else self.root_runtime.weight_options)
+        self.default_weights = front_selection.preferred(self.weight_options)
+        self.weights = (shared_from.weights if self.shared else
+                        front_selection.check(self.weight_options, self.default_weights if weights is None else weights))
         self.embedders = {key: Path(pretrain) / name for key, name in EMBEDDERS.items()
                           if (Path(pretrain) / name).is_file() and not (Path(pretrain) / name).is_symlink()}
         self.profile = self.policy.initial if self.root_runtime is self else profile
@@ -157,17 +169,23 @@ class Runtime:
                 self.options = replace(self.options, extra=shared_from.options.extra,
                                        overlap=shared_from.options.overlap)
                 slot = self.slots[self.slot]
-                key = slot.metadata.get("override_embedder")
+                key = self._key_for(slot)
                 if __package__:
                     from .runtime import front_path
                 else:
                     from runtime import front_path
-                path = self.embedders.get(key, front_path(self.pretrain, "vec"))
+                vec = self.weights.split(".")[0]
+                if key:
+                    path = self.embedders[key]
+                elif vec == "full":
+                    path = front_path(self.pretrain, "vec")
+                else:
+                    path = Path(self.pretrain) / front_selection.VARIANTS[vec][1]
                 parent_key = getattr(shared_from.engine, "embedder_key", None)
                 alternate = {"vec": path} if key != parent_key else {}
                 if (getattr(getattr(shared_from.engine, "runtime", None), "rtx_model", None) is not None
                         and not slot.needs_export and slot.metadata.get("f0")
-                        and slot.metadata.get("samplingRate") == 48000 and key is None):
+                        and slot.metadata.get("samplingRate") in TORCH_RTX_RATES and key is None):
                     alternate["rtx_model"] = slot.model
                 model = slot.checkpoint if self.effective == "torch" else slot.model
                 self.engine = shared_from.engine.fork(model, slot.index, **alternate)
@@ -206,7 +224,7 @@ class Runtime:
     def runtime_choices(self, slot):
         direct = slot.checkpoint is not None and not self._key_for(slot)
         graph = not slot.needs_export or self.export_available
-        rates = (32000, 40000, 48000) if self.policy.native_rtx else (48000,)
+        rates = NATIVE_RTX_RATES if self.policy.native_rtx else TORCH_RTX_RATES
         rtx = (graph and (direct or self.policy.native_rtx) and not self._key_for(slot)
                and slot.metadata.get("f0") and slot.metadata.get("samplingRate") in rates)
         choices = {"torch": direct, "rtx": rtx}
@@ -219,9 +237,17 @@ class Runtime:
     def parallel(self):
         return self.info["pipelineInfo"].get("parallelMode")
 
+    @property
+    def private_route(self):
+        return bool(self.live and self.shared and
+                    (self.profile != self.parent.profile or self.weights != self.parent.weights or
+                     self.chunk != self.parent.chunk or
+                     self.options.extra != self.parent.options.extra or
+                     self.options.overlap != self.parent.options.overlap))
+
     def fork(self, slot=None, *, lane=0, preference=None):
         number = self.slot if slot is None else slot
-        if (self.shared or not self.status.get("shared_capacity") or type(number) is not int
+        if ((self.shared and not self.private_route) or not self.status.get("shared_capacity") or type(number) is not int
                 or (self.parallel == "streams" and number != self.slot)
                 or number not in self.slots or self.slots[number].beatrice or self.catalog.read_slot(self.root, number) != self.slots[number]):
             raise ValueError("Shared model unavailable")
@@ -253,11 +279,12 @@ class Runtime:
             route.close()
         self.routes.clear()
 
-    def create_route(self, profile, *, preference="auto", route_id=None, slot=None):
+    def create_route(self, profile, *, preference="auto", route_id=None, slot=None, weights=None):
         if self.beatrice or self.root_runtime is not self or not self.policy.enabled or not self.policy.permits(self, profile):
             raise ValueError("Profile not permitted")
         route = Runtime(self.root.parent, self.pretrain, profile, slot, self.engine_type,
-                        self.options_type, route_base=self, preference=preference)
+                        self.options_type, route_base=self, preference=preference,
+                        weights=self.weights if weights is None else weights)
         if not route.status.get("shared_capacity"):
             route.close()
             raise ValueError("Profile is not shareable")
@@ -288,15 +315,22 @@ class Runtime:
     def frames(self):
         return self.chunk * 128
 
-    def _take_standby(self, number=None, chunk=None):
+    def _take_standby(self, number=None, chunk=None, *, running=False):
         with self._cache_lock:
             saved, self._standby = self._standby, None
             if self._timer:
                 self._timer.cancel()
                 self._timer = None
         if saved and self.policy.native_rtx:
-            _close(saved[3])
+            if running and self.live:
+                self.live.release_native(saved[3])
+            else:
+                _close(saved[3])
             return None
+        # A live dual-RTX candidate rechecks complete per-stage keys. A
+        # different block may still use the same encoder or decoder.
+        if running and saved and isinstance(saved[3], tuple) and time.monotonic() < saved[2]:
+            return saved[3]
         if saved and saved[:2] == (number, chunk) and time.monotonic() < saved[2]:
             return saved[3]
         return None
@@ -327,9 +361,15 @@ class Runtime:
                         saved, self._standby, self._timer = self._standby, None, None
                     # Drop private pools before returning allocator pages to the driver.
                     if self.policy.native_rtx:
-                        _close(saved[3])
+                        if self.live:
+                            self.live.release_native(saved[3])
+                        else:
+                            _close(saved[3])
                         return
+                    stages = list(saved[3]) if self.live and isinstance(saved[3], tuple) else []
                     del saved
+                    if stages:
+                        self.live.release_graphs(stages)
                     try:
                         import torch
                         torch.cuda.empty_cache()
@@ -413,23 +453,27 @@ class Runtime:
         if (not self.capabilities["hybridPredict"] or self.beatrice or self.error
                 or number != self.slot or epoch != self.epoch or not self.engine):
             return False
+        value, weights = front_selection.unpack(self.weight_options, value, self.weights)
         pref, profile = self.selection("hybridWindow", value)
         _, _, size, extra, fade = value.split(":")
         chunk = int(size)
         options = replace(self.options, extra=int(extra), overlap=int(fade))
         if (pref != "auto" or not self.allows_profile(profile)
                 or (profile == self.profile and self.preference == pref and chunk == self.chunk
-                    and options.extra == self.options.extra)):
+                    and options.extra == self.options.extra and weights == self.weights)):
             return False
-        return self.select(number, chunk=chunk, profile=profile, options=options, preference=pref, preview=True)
+        return self.select(number, chunk=chunk, profile=profile, options=options, preference=pref,
+                           preview=True, weights=weights)
 
     @preparation.track
-    def select(self, number, *, chunk=None, profile=None, options=None, change=None, preference=None, preview=False):
+    def select(self, number, *, chunk=None, profile=None, options=None, change=None, preference=None, preview=False, weights=None):
+        self.cancel_live()
         slot = self.slots[number]
         if self.catalog.read_slot(self.root, number) != slot:
             raise ValueError("Slot changed on disk")
         if slot.beatrice:
             return self._select_beatrice(slot, chunk, profile, options)
+        weights = self.weights if weights is None else front_selection.check(self.weight_options, weights)
         returning_to_rvc = self.beatrice
         recommended = profile == "recommended"
         if recommended:
@@ -506,6 +550,7 @@ class Runtime:
                                          profile=profile or self.profile, index=slot.index)
         try:
             candidate.embedder_key = key
+            front_selection.apply(candidate, self.pretrain, weights)
             if preview and selected != "rtx":
                 if __package__:
                     from . import rtx
@@ -604,6 +649,7 @@ class Runtime:
         self.prepare_needed = True
         self.engine, self.options, self.slot = candidate, options, number
         self.preference, self.effective = preference, selected
+        self.weights = weights
         self.precision_supported = supported
         self.error = None
         if chunk:
@@ -642,7 +688,8 @@ class Runtime:
                                     volume_mode=self.options.volume_mode, rmvpe_threshold=self.options.rmvpe_threshold,
                                     extra=self.options.extra, overlap=self.options.overlap)
         try:
-            child = self.parent.fork(number, preference=self.preference)
+            source = self if self.private_route else self.parent
+            child = source.fork(number, preference=self.preference)
             try:
                 child.engine.warmup(self.frames, options)
                 if self.catalog.read_slot(self.root, number) != self.slots[number]:
@@ -675,6 +722,7 @@ class Runtime:
         return parts[0], profile, number
 
     def selection(self, key, value):
+        value, _ = front_selection.unpack(self.weight_options, value, self.weights)
         pref, profile = self.preference, self.profile
         if key == "hybridWindow":
             pref, name, chunk, extra, overlap = value.split(":")
@@ -691,6 +739,7 @@ class Runtime:
         return pref, profile
 
     def update(self, key, value):
+        self.cancel_live()
         if self.beatrice and key == "hybridProfile":
             if value not in self.beatrice_profiles:
                 raise ValueError("Invalid Beatrice device")
@@ -701,6 +750,7 @@ class Runtime:
         if self.beatrice and key not in ("modelSlotIndex", "tran", "dstId", "serverReadChunkSize"):
             raise ValueError("RVC control unavailable for Beatrice")
         if key in ("hybridRuntime", "hybridProfile", "hybridWindow"):
+            value, weights = front_selection.unpack(self.weight_options, value, self.weights)
             pref, profile = self.selection(key, value)
             if (self.shared or not self.policy.enabled or not self.policy.permits(self, profile)
                     or self.engine is None):
@@ -713,8 +763,8 @@ class Runtime:
                 chunk = int(size)
                 options = replace(options, extra=int(extra), overlap=int(overlap))
             if (profile != self.profile or pref != self.preference or chunk != self.chunk
-                    or options != self.options):
-                self.select(self.slot, chunk=chunk, profile=profile, preference=pref, options=options)
+                    or options != self.options or weights != self.weights):
+                self.select(self.slot, chunk=chunk, profile=profile, preference=pref, options=options, weights=weights)
                 self.epoch = uuid4().hex
                 self.count = self.failures = 0
                 self.times.clear()
@@ -801,7 +851,12 @@ class Runtime:
             self.options = candidate
         self.publish()
 
+    def cancel_live(self):
+        if self.live:
+            self.live.cancel()
+
     def reset(self):
+        self.cancel_live()
         if self.engine is None:
             raise ValueError("No active model")
         self.engine.reset()
@@ -813,7 +868,7 @@ class Runtime:
         started = time.perf_counter()
         self.count += 1
         try:
-            output = self.engine.process(pcm, self.options)
+            output = self.live.process(self, pcm) if self.live else self.engine.process(pcm, self.options)
             if output.dtype != np.int16 or output.shape != pcm.shape:
                 raise ValueError("Invalid engine output")
             audio = output.tobytes()
@@ -870,6 +925,13 @@ class Runtime:
         if inference and not self.beatrice and self.policy.enabled:
             reported = "rtx" if self.preference == "rtx" and getattr(
                 getattr(self.engine, "runtime", None), "rtx_model", None) is not None else self.effective
+            if self.live and ready:
+                from .seamless import capabilities
+                inference.update(capabilities(self))
+            if self.weight_options:
+                inference.update(weightOptions=self.weight_options, weights=self.weights,
+                                 defaultWeights=self.default_weights,
+                                 effectiveWeights=front_selection.effective(self.engine, self.weights))
             inference.update(runtime=reported, runtimePreference=self.preference, autoQuality=self.auto_quality)
         self.info = {
             "status": "OK", "clientCapabilities": self.capabilities, "occupiedModelSlots": self.occupied,
@@ -896,6 +958,7 @@ class Runtime:
         }
 
     def close(self):
+        self.cancel_live()
         self.clear_routes()
         self.clear_warmed()
         self._take_standby()
@@ -970,7 +1033,9 @@ def main():
         # native extensions without constructing a model or opening a device.
         from importlib import import_module
         required = RUNTIMES[os.environ.get("VC_HYBRID_VARIANT", "cuda")]
-        for name in ("hybrid.rtx_native" if __package__ else "runtime", *required, "faiss", "PIL.Image", "voice_changer.RVC.onnx_tools",
+        module = "hybrid.rtx_native" if os.environ.get("VC_HYBRID_VARIANT") == "rtx-only" else (
+            "hybrid.runtime" if __package__ else "runtime")
+        for name in (module, *required, "faiss", "PIL.Image", "voice_changer.RVC.onnx_tools",
                      "voice_changer.RVC.int8_graph"):
             import_module(name)
 
@@ -985,7 +1050,7 @@ def main():
     # The actual indexes stay lazy and are shared only by related engines.
     if sys.platform == "win32":
         try:
-            import faiss
+            import faiss  # noqa: F401 - preload its DLL before audio starts
         except (ImportError, OSError):
             print("FAISS unavailable. Index mixing requires FAISS.", file=sys.stderr)
     transport = Transport(runtime, config["token"], defer_profiles=True)

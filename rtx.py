@@ -11,11 +11,14 @@ import tempfile
 import numpy as np
 
 if __package__:
-    from .policy import rtx_preset, rtx_cache_value
-    from .stream import preparation, refine_high_pitch
+    from . import rtx_compile
+    from .front_selection import VEC_PT
+    from .policy import TORCH_RTX_RATES, rtx_preset, rtx_cache_value
+    from .stream import SAMPLE_CUTS_40K, native_grid, preparation, refine_high_pitch
 else:
-    from policy import rtx_preset, rtx_cache_value
-    from stream import preparation, refine_high_pitch
+    from front_selection import VEC_PT
+    from policy import TORCH_RTX_RATES, rtx_preset, rtx_cache_value
+    from stream import SAMPLE_CUTS_40K, native_grid, preparation, refine_high_pitch
 
 
 def supported(name, capability):
@@ -38,7 +41,7 @@ def eligible(runtime, preference, slot):
             or os.environ.get("VC_HYBRID_PHASE64") == "1"
             or os.environ.get("VC_HYBRID_PITCH_BATCH") == "1"
             or not rtx_preset(runtime.profile) or not slot.metadata.get("f0")
-            or slot.metadata.get("samplingRate") != 48000):
+            or slot.metadata.get("samplingRate") not in TORCH_RTX_RATES):
         return False
     import torch
     ordinal = runtime.device_ids["rvc"]
@@ -81,7 +84,8 @@ def _read(path):
                     os.utime(path, None)
                 except OSError:
                     pass
-                return _remember(path, data[32:])
+                # Avoid copying a complete decoder or pitch plan under the GIL.
+                return _remember(path, memoryview(data)[32:])
     except OSError:
         pass
     return None
@@ -245,7 +249,18 @@ class _Encoder:
     """Read-only GPU views shared independently of voice and sequence length."""
 
     def __init__(self, torch, device, source):
-        self.graph, weights = _compact_encoder(source)
+        if isinstance(source, Path):
+            # Live plans are compiled in a helper. Recreating the full ONNX
+            # graph here holds the playback GIL for hundreds of milliseconds.
+            from .rtx_native import _projection_layout, _projections
+            self.graph = None
+            weights = _projections(source)
+            layout = _projection_layout()
+            if weights.keys() != layout.keys() or any(
+                    w.shape != layout[k].shape or w.dtype != layout[k].dtype for k, w in weights.items()):
+                raise ValueError("Unexpected projection layout")
+        else:
+            self.graph, weights = _compact_encoder(source)
         preparation.step("transfer", "vec")
         flat = torch.from_numpy(np.concatenate([w.ravel() for w in weights.values()])).to(device)
         self.views = {}
@@ -290,7 +305,7 @@ class Stage:
     """One graph and pinned buffer set per stage. Shared lanes serialize each replay."""
 
     def __init__(self, torch, trt, device, logger, shapes, output, plan, cache, encoder=None,
-                 pipeline=False, workspace=None, *, owner=None):
+                 pipeline=False, workspace=None, *, owner=None, runtime_blob=None):
         self.torch, self.device, self.logger = torch, device, logger
         self.encoder = encoder
         self.lock = Lock()
@@ -316,8 +331,10 @@ class Stage:
                 workspace = Workspace(torch, device, size)
             self.workspace, self.lock = workspace, workspace.lock
         self.cache = self.config.create_runtime_cache()
-        blob = bytes(owner.cache.serialize()) if owner else _read(cache)
+        blob = bytes(owner.cache.serialize()) if owner else (runtime_blob if runtime_blob is not None else _read(cache))
         self.hit = bool(blob and self.cache.deserialize(blob))
+        if runtime_blob is not None and not self.hit:
+            raise rtx_compile.Unavailable("Invalid background RTX runtime cache")
         self.config.set_runtime_cache(self.cache)
         self.context = self.engine.create_execution_context(self.config)
         if not self.context:
@@ -607,7 +624,7 @@ _QUERY_LAYOUTS = {
 
 def query_level(preset, path, frames, decoder_frames, tail):
     if (_QUERY_WINDOWS.get(preset) != (frames, decoder_frames, tail)
-            or path.name not in ("content_vec_500.onnx", "hubert_base.pt") or not resident_enabled("vec")):
+            or path.name not in ("content_vec_500.onnx", *VEC_PT) or not resident_enabled("vec")):
         return None
     tier = preset[-1]
     if os.environ.get(f"VC_HYBRID_{tier.upper()}_QUERIES", "1") == "0":
@@ -670,9 +687,13 @@ def _content_queries(source, level):
     return model.SerializeToString()
 
 
-def _plan_key(version, uuid, name, frames, tail, trim, level=None):
+def _plan_key(version, uuid, name, frames, tail, trim, level=None, *, path=None):
     # Invalidate both the serialized decoder and its JIT cache. Keep the
     # existing HuBERT, RMVPE and untrimmed decoder plans usable.
+    if name == "rvc" and tail and path is not None and native_grid(path):
+        # Native grids use their own margins, independent of the 48 kHz
+        # fusion table. In particular G can trim non-200 ms blocks here.
+        return "native-tail-v1", version, str(uuid), name, frames, tail, level, _native_trim()
     variant = "residual-tail-v1" if trim else "v1"
     key = variant, version, str(uuid), name, frames, tail
     cuts = precise_cuts(tail, level) if trim else None
@@ -687,6 +708,10 @@ def _plan_key(version, uuid, name, frames, tail, trim, level=None):
     if level == "a":
         return key + ("fp32-no-tf32-v1",)
     return key + ("mixed-v1", level) if level else key
+
+
+def _native_trim():
+    return os.environ.get("VC_HYBRID_TRIM_RESIDUALS") != "0"
 
 
 def trim_residuals(tail, level=None):
@@ -714,17 +739,22 @@ def precise_cuts(tail, level):
 
 def single_row(name, path, frames):
     # 24 hops plus 7 input hops and the STFT right endpoint = 32.
-    return name == "f0" and frames == 24 * 480 and path.suffix.lower() == ".pt"
+    return name == "f0" and frames == 24 * 480 and path.suffix.lower() in (".pt", ".pth")
 
 
 def stage_source(api, name, path, frames, tail, level, *, fused=True):
     cuts = sample_cuts(tail, level) if fused and name == "rvc" else None
-    if name in ("vec", "f0") and path.suffix.lower() == ".pt":
+    if name in ("vec", "f0") and path.suffix.lower() in (".pt", ".pth"):
         if __package__:
             from .front_graph import build
         else:
             from front_graph import build
         source = build(name, path, single_row=single_row(name, path, frames)).SerializeToString()
+    elif name == "rvc" and native_grid(path):
+        # Even when history is too short to trim, previous 40 kHz imports
+        # need explicit oscillator and noise inputs for the RTX bindings.
+        source = api._tail_graph(path, frames, tail or frames // 480 + 8,
+                                 crop_stages=fused and bool(tail) and _native_trim(), fast=level == "g")
     elif cuts:
         if __package__:
             from . import precision
@@ -752,10 +782,12 @@ def stage_source(api, name, path, frames, tail, level, *, fused=True):
 
 def load_stage(api, name, path, frames, ordinal, tail, level=None, *, pipeline=False, workspace=None):
     args = api, name, path, frames, ordinal, tail, level, pipeline, workspace
-    if name == "rvc" and sample_cuts(tail, level):
+    if name == "rvc" and (sample_cuts(tail, level) or (tail and _native_trim() and native_grid(path))):
         try:
             return _load_stage(*args, resident=False)
         except Exception as exc:
+            if __package__ and isinstance(exc, rtx_compile.Unavailable):
+                raise
             reason = type(exc).__name__
         stage, info = _load_stage(*args, resident=False, fused=False)
         info["sampleCropFallback"] = reason
@@ -765,6 +797,8 @@ def load_stage(api, name, path, frames, ordinal, tail, level=None, *, pipeline=F
             return _load_stage(*args, resident=True)
         except Exception as exc:
             # Drop failed contexts and their traceback before the full-size retry.
+            if __package__ and isinstance(exc, rtx_compile.Unavailable):
+                raise
             reason = type(exc).__name__
         if level in _QUERY_LAYOUTS:
             # A different encoder export or a failed build must never feed
@@ -788,7 +822,9 @@ def _load_stage(api, name, path, frames, ordinal, tail, level, pipeline, workspa
     with torch.cuda.device(device):
         props = torch.cuda.get_device_properties(device)
         trim = trim_residuals(tail, level)
-        key = _plan_key(trt.__version__, props.uuid, name, frames, tail, trim, level)
+        key = _plan_key(trt.__version__, props.uuid, name, frames, tail, trim, level, path=path)
+        native = key[0] == "native-tail-v1"
+        cuts = sample_cuts(tail, level) if fused and name == "rvc" and not native else None
         if not fused:
             key += ("unfused",)
         digest = sha256(repr(key).encode())
@@ -797,16 +833,18 @@ def _load_stage(api, name, path, frames, ordinal, tail, level, pipeline, workspa
         encoder = None
         # A PT-backed plan needs no intermediate files. Materialize its graph
         # only on a cache miss (or to upload the shared L12 projections).
-        checkpoint = name in ("vec", "f0") and path.suffix.lower() == ".pt"
+        checkpoint = name in ("vec", "f0") and path.suffix.lower() in (".pt", ".pth")
         if checkpoint:
             if __package__:
                 from . import front_graph
             else:
                 import front_graph
             identity = front_graph.identity(name, path)
+        live = __package__ and rtx_compile.live_active()
         if resident:
             if checkpoint:
-                encoder, fingerprint = _encoder(torch, device, identity, build=lambda: front_graph.build(name, path))
+                encoder, fingerprint = _encoder(torch, device, identity,
+                                                build=lambda: path if live else front_graph.build(name, path))
             else:
                 encoder, fingerprint = _encoder(torch, device, path.read_bytes())
             digest.update(b"resident-l12-v1" + fingerprint)
@@ -823,20 +861,41 @@ def _load_stage(api, name, path, frames, ordinal, tail, level, pipeline, workspa
         jit = file(b"pipeline-jit-v1" if pipeline else b"jit")
         preparation.step("cache", name)
         plan = _read(target)
+        # Check the actual JIT payload as well as the plan. The disk cache
+        # can be disabled, evicted or corrupt while the RAM cache is valid.
+        blob = _read(jit) if live and plan else None
+        if live:
+            if not blob:
+                plan = None
+                rtx_compile.dual_stage(torch, ordinal, name, path, frames, tail, level,
+                                       pipeline, resident, fused)
+                plan, blob = _read(target), _read(jit)
+                if not plan or not blob:
+                    raise rtx_compile.Unavailable("Background RTX plan unavailable")
+            rtx_compile.before_load()
         stage = None
         if plan:
             try:
                 preparation.step("transfer", name)
                 stage = Stage(torch, trt, device, logger, shapes, api.OUTPUTS[name], plan, jit,
-                              encoder, pipeline, workspace)
+                              encoder, pipeline, workspace, runtime_blob=blob)
             except (RuntimeError, ValueError):
-                pass
+                if live:
+                    raise
         if not stage:
             if encoder:
-                source = _content_queries(encoder.graph, level) if level in _QUERY_LAYOUTS else encoder.graph
+                source = encoder.graph
+                if source is None:
+                    # A later stopped-stream cache miss may reuse a bank
+                    # uploaded by live handover. Only then rebuild the graph.
+                    source, _ = _compact_encoder(front_graph.build(name, path))
+                if level in _QUERY_LAYOUTS:
+                    source = _content_queries(source, level)
                 bindings = {**shapes, **{k: tuple(v.shape) for k, v in encoder.views.items()}}
             else:
                 source = stage_source(api, name, path, frames, tail, level, fused=fused)
+                if native and b"vc_residual_0_0_start" in source:
+                    cuts = SAMPLE_CUTS_40K
                 bindings = shapes
             preparation.step("compile", name)
             plan = _compile(trt, logger, source, bindings, api.OUTPUTS[name], strict=level == "a")
@@ -849,7 +908,6 @@ def _load_stage(api, name, path, frames, ordinal, tail, level, pipeline, workspa
                        graphPrecision="a" if level in _QUERY_LAYOUTS else level or "a", disableTF32=level == "a",
                        **({"contentQueryLengths": [n for _, n in _QUERY_LAYOUTS[level][1]]}
                           if level in _QUERY_LAYOUTS else {}),
-                       **({"sampleCuts": list(sample_cuts(tail, level))}
-                          if fused and name == "rvc" and sample_cuts(tail, level) else {}),
+                       **({"sampleCuts": list(cuts)} if cuts else {}),
                        **({"residentWeightBytes": encoder.nbytes} if encoder else {}),
                        **({"waveformFrames": tail} if tail else {}))

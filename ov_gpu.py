@@ -362,7 +362,7 @@ def pack_source(model, ov):
     return count
 
 
-def split_sine(model, ov):
+def split_sine(model, ov, *, hop=480):
     """Keep both pitch integrators in FP32. Only the final sine crosses devices."""
     nodes = [node for node in model.get_ordered_ops() if node.get_type_name() == "Sin"]
     if len(nodes) != 1 or nodes[0].output(0).element_type != ov.Type.f32:
@@ -370,7 +370,13 @@ def split_sine(model, ov):
     output = nodes[0].output(0)
     params = model.get_parameters()
     pitch = [v for v in params if v.output(0).any_name in ("pitchf", "phase")]
-    if len(pitch) != 2 or list(output.shape) != list(model.input("excitation").shape):
+    # The lane advances noise on the 48 kHz clock. A native-rate decoder
+    # integrates pitch and consumes its phase signal on its own sample grid.
+    if len(pitch) != 2 or hop not in (400, 480):
+        raise ValueError("Unsupported RVC excitation")
+    frames = model.input("pitchf").shape[1]
+    if (list(model.input("excitation").shape) != [1, frames * 480, 1]
+            or list(output.shape) != [1, frames * hop, 1]):
         raise ValueError("Unsupported RVC excitation")
     branch = ov.Model([output], pitch).clone()
     external = ov.opset13.parameter(list(output.shape), ov.Type.f32, name="sine_fp")
@@ -454,7 +460,8 @@ def mobile_stage(runtime, core, name, path, frames, device, tail, width, key):
 
     if name == "f0":
         graph, inputs, _ = runtime.read_model(core, name, runtime.graph_path(name, path), frames)
-        count = runtime._quantize_deep_pitch(graph, ov)
+        pitch_core = path if path.name == runtime.front_selection.PITCH_PT[2] else None
+        count = runtime._quantize_deep_pitch(graph, ov, pitch_core)
         # All three mixed iGPU presets use exactly the same calibrated PT graph.
         # Keep per-preset fallback keys separate, but reuse the native binary.
         key = (*runtime._graph_key(name, device, path, frames, "h"), "igpu", "deep")
@@ -477,14 +484,18 @@ def mobile_stage(runtime, core, name, path, frames, device, tail, width, key):
     if width == "packed":
         info["packedSource"] = pack_source(graph, ov)
         rewrites += info["packedSource"]
-    branch, body = split_sine(graph, ov)
+    native = b"vc_excitation_grid" in source
+    branch, body = split_sine(graph, ov, hop=400 if native else 480)
     osc = core.compile_model(branch, "CPU", dict(INFERENCE_NUM_THREADS=1, NUM_STREAMS=1,
                              INFERENCE_PRECISION_HINT="f32", ENABLE_CPU_PINNING=False))
-    program = PhaseProgram(osc, compile_graph(body, width))
+    program = PhaseProgram(osc, compile_graph(body, width + "-native-v1" if native else width))
     info.update(inputs=inputs, rewrites=rewrites + 5 + int(tiled), waveformFrames=tail,
                 phaseDevice="CPU", phaseThreads=1, polyphase=True)
     if b"vc_residual_0_0_start" in source:
-        info["preciseCuts"] = cuts
+        if native:
+            info["sampleCuts"] = runtime.SAMPLE_CUTS_40K
+        else:
+            info["preciseCuts"] = cuts
     if tiled:
         info["phaseTile"] = 160
     return program, info

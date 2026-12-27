@@ -125,6 +125,20 @@ Use `VC_HYBRID_RTX_REFRESH=conv` to try convolution reuse at 3 seconds. E, D, F 
 - 不同档位的编译结果按内容去重。在 Server 存储管理中可单独清理 GPU 缓存，清理后需要重新编译。预测预热只在本机空闲时执行，最多保留一套备用计算图。每路音频的历史和相位独立。
 - Identical plan sections share storage across presets. Clear the GPU cache separately in Server storage settings to force a rebuild. Prewarm runs on idle local connections and keeps at most one spare graph set. Each stream keeps its own audio history and phase.
 
+### 変声中の切り替え · 实时切换 · Live switching
+
+本機の TensorRT-RTX では、単体版でも PyTorch 同梱版でも、同じ GPU のまま品質、ブロック長、追加履歴、クロスフェード、導入済みの重みをまとめて変更できます。対応する RVC モデルへの切り替えにも、同じ接続の履歴、位相、つなぎ目を引き継ぎます。
+
+本机连接时，独立版和与 PyTorch 一起安装的 TensorRT-RTX 都可在同一显卡上切换档位、分块、历史长度、交叉淡化和已安装的前端权重。切换到兼容的 RVC 模型时，沿用本会话的声音历史、相位和拼接状态。
+
+The local Host forwards a leased request without resetting the PCM sequence. The selected runtime and device assignment stay fixed. The Worker advertises eligible presets in `liveProfiles`, compatible model numbers in `liveSlots`, and support for installed ContentVec/RMVPE combinations in `liveWeights`. Requests accept a preset, an optional `slot`, a verified `weights` ID and, with `liveWindow`, an optional `window`. The `chunk` field counts groups of 128 samples. Both `extra` and `fade` count samples at 48 kHz. Changing voices resets the speaker to zero and disables index mixing. The previous route stays active during compilation.
+
+For a different block size, the Worker waits for the first packet of the prepared size. The client gradually adjusts playback lead using overlap-add. It holds the first result until it verifies the settings. On explicit rejection it regroups the buffered input at the old size without repeating input effects. At the same block size the Worker can retry a failed first block directly on the old engine. No session sends dry audio as a fallback.
+
+- Automatic standby retains one previous set per stream for 30 seconds. Set `VC_HYBRID_RTX_VRAM_SECONDS` to 5–3600 seconds, or use `VC_HYBRID_RTX_VRAM=off` to release it immediately. Shared and server-owned graphs remain resident while referenced.
+- `VC_HYBRID_RTX_FAST=1` writes new entries uncompressed under the same disk budget. Older entries remain readable. Live compilation of a missing preset requires writable disk caching.
+- With enough free memory, startup can use up to three compiler processes. `VC_HYBRID_RTX_PARALLEL=0` disables parallel building.
+
 `VC_HYBRID_RTX_PIPELINE=0` selects staged execution. `VC_HYBRID_RTX_DISK=0` disables the standalone disk cache. The bundled PTX runs through the GPU driver. Only maintainers regenerating it need the developer toolkit.
 
 ```powershell

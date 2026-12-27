@@ -1,5 +1,6 @@
 """Read two immutable RVC archives without pickle, fairseq or an exporter runtime.
 
+The optional .pth banks contain only a checked sequence of numeric arrays.
 Storage offsets below are specific to these SHA-256 identities. Never infer an
 archive layout from a filename or reuse this reader for arbitrary voice models.
 """
@@ -9,14 +10,25 @@ from zipfile import ZipFile
 
 import numpy as np
 
+if __package__:
+    from .front_selection import SOURCES
+else:
+    from front_selection import SOURCES
+
 ARCHIVES = {
-    "vec": ("hubert_base.pt", "archive", "f54b40fd2802423a5643779c4861af1e9ee9c1564dc9d32f54f20b5ffba7db96"),
-    "f0": ("rmvpe.pt", "rmvpe2", "6d62215f4306e3ca278246188607209f09af3dc77ed4232efdd069798c4ec193"),
+    "vec": ("hubert_base.pt", "archive", SOURCES["vec"]),
+    "f0": ("rmvpe.pt", "rmvpe2", SOURCES["f0"]),
 }
 Block = namedtuple("Block", "name op_type input output")
 
 
-def read(name, path, *, projections=None):
+def read(name, path, *, projections=None, capture=None):
+    if path.suffix.lower() == ".pth":
+        if __package__:
+            from .front_bank import arrays
+        else:
+            from front_bank import arrays
+        return arrays(name, path, projections)
     _, root, digest = ARCHIVES[name]
     with path.open("rb") as f:
         if hashlib.file_digest(f, "sha256").hexdigest() != digest:
@@ -26,11 +38,13 @@ def read(name, path, *, projections=None):
             def tensor(index, *shape, compact=False):
                 data = archive.read(f"{root}/data/{index}")
                 a = np.frombuffer(data, dtype="<f2").reshape(shape)
+                if capture is not None:
+                    capture[index] = a
                 return a.copy() if compact else a.astype(np.float32)
             return _content(tensor, projections) if name == "vec" else _pitch(tensor)
 
 
-def _content(tensor, projections=None):
+def _content(tensor, projections=None, *, channels=512):
     w = {}
 
     def norm(k, i, size=768):
@@ -48,9 +62,10 @@ def _content(tensor, projections=None):
 
     for layer, i in enumerate((2, 5, 6, 7, 8, 9, 10)):
         width = (10, 3, 3, 3, 3, 2, 2)[layer]
-        w[f"hubert.feature_extractor.conv_layers.{layer}.conv.weight"] = tensor(i, 512, 512 if layer else 1, width)
+        w[f"hubert.feature_extractor.conv_layers.{layer}.conv.weight"] = tensor(
+            i, 512 if layer else channels, 1 if not layer else channels if layer == 1 else 512, width)
     base = "/hubert/feature_extractor/conv_layers.0/layer_norm/Unsqueeze"
-    w[base + "_output_0"], w[base + "_1_output_0"] = tensor(3, 512), tensor(4, 512)
+    w[base + "_output_0"], w[base + "_1_output_0"] = tensor(3, channels), tensor(4, channels)
     linear("hubert.feature_projection.projection", 11, 512)
     w["hubert.encoder.pos_conv_embed.conv.bias"] = tensor(13, 768)
     g, v = tensor(14, 1, 1, 128), tensor(15, 768, 48, 128)
@@ -78,7 +93,7 @@ def _mel():
     return ramp
 
 
-def _pitch(tensor):
+def _pitch(tensor, *, hidden=512, rows=3):
     w = {"mel": _mel(), "window": np.hanning(1025)[:-1].astype("f"),
          "centers": np.arange(360, dtype="f") * 20 + 1997.379408437619}
     blocks = []
@@ -98,7 +113,8 @@ def _pitch(tensor):
     # Fold inference batch normalization in FP32, including transposed kernels.
     def conv(x, inp, out, transpose=False):
         nonlocal i
-        kernel = tensor(i, *((inp, out) if transpose else (out, inp)), 3, 3)
+        height = rows if prefix.endswith('/intermediate/') and not transpose else 3
+        kernel = tensor(i, *((inp, out) if transpose else (out, inp)), height, 3)
         gamma, bias, mean, var = [tensor(i + j, out) for j in range(1, 5)]
         i += 6  # skip num_batches_tracked
         scale = gamma / np.sqrt(var + 1e-5)
@@ -108,7 +124,8 @@ def _pitch(tensor):
     def group(x, inp, out):
         nonlocal i
         for _ in range(4):
-            y = conv(conv(x, inp, out), out, out)
+            middle = hidden if prefix.endswith('/intermediate/') else out
+            y = conv(conv(x, inp, middle), middle, out)
             if inp != out:
                 x = op("Conv", x, tensor(i, out, inp, 1, 1), tensor(i + 1, out))
                 i += 2

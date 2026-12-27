@@ -15,7 +15,7 @@ from hybrid.tests.test_worker_fixture import Engine, Options
 from hybrid.transport import Transport
 
 
-def graph(rate=48000):
+def graph(rate=48000, *, strides=None, oscillator=False):
     """Tiny test network with the VC_CLIENT signature and checked weight names."""
     from onnx import TensorProto as T, helper as h
     from voice_changer.RVC.onnx_tools import _metadata
@@ -42,10 +42,26 @@ def graph(rate=48000):
                              "dec.conv_pre.weight", "dec.conv_post.weight")):
         weights.append(tensor(key, T.FLOAT, [1, 1, 1], [1]))
         nodes.append(op("Conv", [f"y{i}", key], [f"y{i+1}"]))
-    for i, stride in enumerate(([12, 10] if rate == 48000 else [10, 8]) + [2, 2], start=4):
+    if strides is None:
+        strides = {32000: [10, 8], 40000: [10, 10], 48000: [12, 10]}[rate]
+    for i, stride in enumerate(strides + [2, 2], start=4):
         weights.append(tensor(f"w{i}", T.FLOAT, [1, 1, stride], [1]*stride))
         nodes.append(op("ConvTranspose", [f"y{i}", f"w{i}"], [f"y{i+1}"], strides=[stride]))
     nodes += [op("Reshape", ["y8", "flat"], ["out"]), op("Clip", ["out"], ["audio"])]
+    if oscillator:
+        prefix = "/dec/m_source/l_sin_gen/"
+        nodes[-1].output[0] = "base"
+        nodes.extend([
+            op("RandomNormalLike", ["base"], ["z"], name="/RandomNormalLike"),
+            op("RandomNormalLike", ["base"], ["e"], name=prefix + "RandomNormalLike"),
+            op("RandomUniformLike", ["base"], ["p0"], name=prefix + "RandomUniformLike"),
+            op("Sin", ["p0"], ["s"], name=prefix + "Sin"),
+            *(op("ReduceL2", [name], [name + "_norm"], keepdims=0) for name in ("z", "e", "s")),
+            op("Add", ["base", "z_norm"], ["noisy"]),
+            op("Add", ["noisy", "e_norm"], ["source"]),
+            op("Add", ["source", "s_norm"], ["mix"]),
+            op("Clip", ["mix"], ["audio"]),
+        ])
     network = h.make_graph(nodes, "test", inputs, [value("audio", T.FLOAT, ["n"])], weights)
     model = h.make_model(network, opset_imports=[h.make_opsetid("", 17)])
     h.set_model_props(model, {"metadata": json.dumps(_metadata(768, True, rate))})
@@ -198,8 +214,47 @@ class LibraryTest(unittest.TestCase):
         self.assertEqual(self.runtime.slots[4].metadata["samplingRate"], 32000)
 
     @unittest.skipUnless(CAN_IMPORT, "ONNX validator required")
+    def test_40k_streaming_copy_only_for_known_explicit_sources(self):
+        import onnx
+        raw = graph(40000, oscillator=True)
+        self.upload({"model": raw})
+        entry = snapshot(self.root, 4)
+        self.assertEqual(entry.files["model"].read_bytes(), raw)
+        self.assertEqual(entry.params["hybridGrid"], 1)
+        derived = self.runtime.slots[4].model
+        self.assertEqual(derived.name, "声.hybrid.onnx")
+        loaded = onnx.load(derived, load_external_data=False)
+        self.assertTrue({"phase", "excitation", "noise"} <= {p.name for p in loaded.graph.input})
+        self.assertIn(b"vc_excitation_grid", derived.read_bytes())
+        self.upload({"model": graph(40000)}, slot=5)
+        self.assertNotIn("hybridFile", snapshot(self.root, 5).params)
+        self.assertEqual(self.runtime.slots[5].model.name, "声.onnx")
+
+    @unittest.skipUnless(CAN_IMPORT, "ONNX validator required")
+    def test_40k_previous_import_gets_fixed_noise_inputs_in_memory(self):
+        import onnx
+        from hybrid import cuda_binding, precision, runtime
+
+        raw = graph(40000, oscillator=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "original.onnx"
+            path.write_bytes(raw)
+            data, _ = cuda_binding.specialize(path, "rvc", 308 * 480, runtime.input_shapes, True)
+            model = onnx.load_from_string(data)
+            precision._stream_sources(model)
+            precision._stream_sources(model)
+            onnx.checker.check_model(model)
+            ports = {x.name: [d.dim_value for d in x.type.tensor_type.shape.dim] for x in model.graph.input}
+            self.assertEqual(ports["noise"], [1, 192, 316])
+            # External excitation stays on the stream clock, not the model clock.
+            self.assertEqual(ports["excitation"], [1, 316 * 480, 1])
+            self.assertEqual(ports["phase"], [1, 1, 1])
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            self.assertEqual(path.read_bytes(), raw)
+
+    @unittest.skipUnless(CAN_IMPORT, "ONNX validator required")
     def test_bad_graph_wrong_rate_occupied_and_cross_lease(self):
-        for invalid in (b"bad", graph(40000)):  # 32 kHz strides with inconsistent 40 kHz metadata
+        for invalid in (b"bad", graph(40000, strides=[10, 8])):
             with self.assertRaises(LibraryError):
                 self.upload({"model": invalid})
             self.assertFalse((self.root / "4").exists())

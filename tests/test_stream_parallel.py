@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import gc
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import threading
 import time
@@ -109,6 +110,50 @@ class ParallelTests(unittest.TestCase):
 
 
 class IndexTests(unittest.TestCase):
+    def test_live_ivf_budget_is_lane_local_and_restored_on_failure(self):
+        class Index:
+            nlist, nprobe, ntotal = 256, 1, 10000
+
+        threads = threading.local()
+
+        def set_limit(n):
+            threads.limit = n
+
+        faiss = SimpleNamespace(IndexIVFFlat=Index, omp_get_max_threads=lambda: threads.limit,
+                                 omp_set_num_threads=set_limit)
+        index = Index()
+        rtx = SimpleNamespace(rtx_model=Path("live.onnx"), route=("CUDA",) * 3)
+        native = SimpleNamespace(route=rtx)
+        barrier = threading.Barrier(2)
+
+        def query(rt, rows, expected):
+            set_limit(20)
+            with self.assertRaisesRegex(RuntimeError, "search"):
+                with engine._index_threads(rt, index, rows):
+                    barrier.wait(timeout=5)
+                    self.assertEqual(threads.limit, expected)
+                    raise RuntimeError("search")
+            self.assertEqual(threads.limit, 20)
+
+        with patch.dict("sys.modules", faiss=faiss), ThreadPoolExecutor(2) as pool:
+            a = pool.submit(query, native, 16, 1)
+            b = pool.submit(query, rtx, 260, 2)
+            a.result(timeout=10)
+            b.result(timeout=10)
+            set_limit(1)
+            with engine._index_threads(native, index, 500):
+                self.assertEqual(threads.limit, 1)
+            set_limit(20)
+            with engine._index_threads(SimpleNamespace(rtx_model=None), index, 16):
+                self.assertEqual(threads.limit, 20)
+            index.nlist = 4096
+            with engine._index_threads(native, index, 260):
+                self.assertEqual(threads.limit, 4)
+            self.assertEqual(threads.limit, 20)
+            index.nprobe = 3
+            with engine._index_threads(rtx, index, 260):
+                self.assertEqual(threads.limit, 20)
+
     def test_shared_only_within_generation_and_engine_family(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "test.index"

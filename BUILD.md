@@ -19,6 +19,16 @@ Check out this repository as `hybrid` under a matching Windows x64 Voice Changer
 .\.venv\Scripts\python.exe -B hybrid/build.py dist/hybrid-local
 ```
 
+### RVC の軽量版とセッション
+
+Server の `resources/pretrain/` に置く [軽量版](WEIGHTS.md) は Hybrid 専用の数値ファイルです。通常の音色モデルとは別に扱います。変換器は既知の元ファイルから作成し、形式、元ファイルの識別子、配列の順序と長さ、有限値、ペイロードの SHA-256 を検査します。公開配布用のファイルは同梱しません。
+
+- `contentvec_384.pth` は特徴抽出の畳み込みを 384 チャネルに絞り、投影行列を 32 要素ごとの 12 ビットで保存します。出力は引き続き 768 次元です。
+- `rmvpe_256.pth` は中間層の幅を 256 に絞り、対象の畳み込みを 6 ビットで保存します。どちらも保存精度と実行精度は別です。声質や音高の変化は素材により異なります。
+- `rmvpe_core32.pth` は内部の音高窓が 32 フレームのときだけ使います。時間軸が 1 行まで縮む層では中央の行だけを保存し、量子化の基準には元の 3 × 3 の最大絶対値を残します。窓が変わったら `rmvpe.pt` を使います。音声ブロックの長さとは別の値です。
+
+Client は `pipelineInfo.inference.weightOptions` の ID から組み合わせを選びます。専用セッションは `hybridWindow`・`hybridProfile`・`hybridRuntime` の値の末尾に `@v384.w256` などを付け、共有セッションは取得時に `X-VCC-Weights` を渡します。再生中のほかの音声を守るため、未準備の経路は空き時間に用意します。選択は `weights`、埋め込み設定や窓の条件を反映した結果は `effectiveWeights` で確認できます。
+
 ### TensorRT-RTX · Windows x64
 
 最高品質 A（`cuda-all`）では、3 段とも TF32 を無効にしてコンパイルします。追加推論を 10 秒にすると、200 ms ブロックでデコーダーの入力は 1,016 フレームになります。高品質 E とはコンパイル済みのグラフを分けています。
@@ -264,7 +274,7 @@ Server CLI (OpenVINO / ONNX Runtime)
 
 ### OpenVINO CPU · 計算グラフの切り替え / 可选计算图 / Optional graphs
 
-標準では、48 kHz RVC の生成窓が 60 フレームまたは G の 80 フレームのとき、CPU は 4 段のアップサンプリングを多相行列積に変換します。全段 CPU の G で標準の `rmvpe.pt` と音高窓（31 フレーム、400 ms では 63 フレーム）を使うときは、深部の畳み込み 51 層を INT8 にします。未対応のグラフでは通常の計算に戻ります。音高の判定にわずかな差が出ることがあります。
+標準では、対応する 40 kHz RVC、または 48 kHz RVC の 60 フレーム窓と G の 80 フレーム窓で、CPU は 4 段のアップサンプリングを多相行列積に変換します。全段 CPU の G で標準の `rmvpe.pt` と音高窓（31 フレーム、400 ms では 63 フレーム）を使うときは、深部の畳み込み 51 層を INT8 にします。未対応のグラフでは通常の計算に戻ります。音高の判定にわずかな差が出ることがあります。
 
 `VC_HYBRID_OV_CPU_PLAN` を指定すると標準動作を上書きできます。変数を削除して Server を再起動すると標準に戻ります。
 
@@ -273,29 +283,29 @@ Server CLI (OpenVINO / ONNX Runtime)
 - `tiles` · 全段 CPU、G、200 ms、履歴 3 秒、差分推論で投影行列を 768 行ずつ処理します。
 - `both` · `tiles` と `polyphase` を使います。深部の INT8 は使いません。
 
-默认对符合条件的 48 kHz RVC 解码器（60 帧或 G 档 80 帧生成窗口）使用多相融合。全 CPU 的 G 档使用标准 `rmvpe.pt` 和 31 帧音高窗口（400 ms 时为 63 帧）时，还会把深层 51 个卷积转为 INT8。音高判定可能略有变化。不支持时回退。用 `off` 关闭两项，`polyphase` 只用多相融合，`tiles` 只做投影分块（全 CPU、G、200 ms、3 秒历史、增量推理），`both` 组合后两项。删除变量并重启 Server 恢复默认。
+默认对符合条件的 40 kHz RVC 解码器，以及 48 kHz 解码器的 60 帧窗口和 G 档 80 帧窗口使用多相融合。全 CPU 的 G 档使用标准 `rmvpe.pt` 和 31 帧音高窗口（400 ms 时为 63 帧）时，还会把深层 51 个卷积转为 INT8。音高判定可能略有变化。不支持时回退。用 `off` 关闭两项，`polyphase` 只用多相融合，`tiles` 只做投影分块（全 CPU、G、200 ms、3 秒历史、增量推理），`both` 组合后两项。删除变量并重启 Server 恢复默认。
 
-Supported 48 kHz RVC decoders with a 60-frame synthesis window or an 80-frame G window use polyphase upsampling on CPU. All-CPU G with the standard `rmvpe.pt` and a 31-frame pitch window (63 at 400 ms) also uses INT8 for 51 deep convolutions. Pitch decisions can differ slightly. Unsupported graphs fall back independently. Override with `off` for neither, `polyphase` for upsampling alone, `tiles` for 768-row projection tiles alone (all-CPU G, 200 ms, 3 s, incremental), or `both` for tiles and polyphase. Unset and restart Server to restore defaults.
+CPU uses polyphase upsampling for compatible 40 kHz RVC decoders and for 48 kHz models with a 60-frame window or an 80-frame G window. All-CPU G with the standard `rmvpe.pt` and a 31-frame pitch window (63 at 400 ms) also uses INT8 for 51 deep convolutions. Pitch decisions can differ slightly. Unsupported graphs fall back independently. Override with `off` for neither, `polyphase` for upsampling alone, `tiles` for 768-row projection tiles alone (all-CPU G, 200 ms, 3 s, incremental), or `both` for tiles and polyphase. Unset and restart Server to restore defaults.
 
-全段 CPU の G（200 / 400 ms）では、対応する 48 kHz RVC v2 の残差畳み込み 72 層を INT8 で実行します。最終 18 層では、モデルごとに合成入力からチャンネル別の振幅を求め、重みとのバランスを取ります。校正やコンパイルに失敗すると 54 層、続いて浮動小数点へ戻ります。`VC_HYBRID_OV_Q72=0` で最終段を FP32 に、`VC_HYBRID_OV_CPU_PLAN=floatdecoder` でデコーダー全体を浮動小数点に戻せます。
+全段 CPU の G（200 / 400 ms）では、対応する 40 / 48 kHz RVC v2 の残差畳み込み 72 層を INT8 で実行します。最終 18 層では、モデルごとに合成入力からチャンネル別の振幅を求め、重みとのバランスを取ります。校正やコンパイルに失敗すると 54 層、続いて浮動小数点へ戻ります。`VC_HYBRID_OV_Q72=0` で最終段を FP32 に、`VC_HYBRID_OV_CPU_PLAN=floatdecoder` でデコーダー全体を浮動小数点に戻せます。
 
-全 CPU G 档、200 或 400 ms、支持的 48 kHz RVC v2 使用 72 层残差卷积 INT8。末级 18 层以合成输入逐通道校准，平衡激活值和权重的范围。校准或编译失败时先回退到 54 层，再回退到浮点。`VC_HYBRID_OV_Q72=0` 保持末级 FP32，`VC_HYBRID_OV_CPU_PLAN=floatdecoder` 只关闭解码器量化。
+全 CPU G 档、200 或 400 ms、支持的 40 / 48 kHz RVC v2 使用 72 层残差卷积 INT8。末级 18 层以合成输入逐通道校准，平衡激活值和权重的范围。校准或编译失败时先回退到 54 层，再回退到浮点。`VC_HYBRID_OV_Q72=0` 保持末级 FP32，`VC_HYBRID_OV_CPU_PLAN=floatdecoder` 只关闭解码器量化。
 
-On supported all-CPU G graphs (48 kHz RVC v2, 200 or 400 ms), 72 residual convolutions use INT8. Eight synthetic probes measure activation peaks. The last 18 layers balance input channels against their weights before quantization. Calibration or compilation failure retries 54 layers, then float. Set `VC_HYBRID_OV_Q72=0` for a float final stage or `VC_HYBRID_OV_CPU_PLAN=floatdecoder` to disable decoder quantization. Inspect `pipelineInfo.stages.rvc` for `decoderInt8`, `decoderCalibration`, `channelFallback` and `decoderInt8Fallback`.
+On supported all-CPU G graphs (40 or 48 kHz RVC v2, 200 or 400 ms), 72 residual convolutions use INT8. Eight synthetic probes measure activation peaks. The last 18 layers balance input channels against their weights before quantization. Calibration or compilation failure retries 54 layers, then float. Set `VC_HYBRID_OV_Q72=0` for a float final stage or `VC_HYBRID_OV_CPU_PLAN=floatdecoder` to disable decoder quantization. Inspect `pipelineInfo.stages.rvc` for `decoderInt8`, `decoderCalibration`, `channelFallback` and `decoderInt8Fallback`.
 
-OpenVINO GPU では対応する 48 kHz デコーダーの多相アップサンプリングと、60 / 80 フレーム窓の受容野に合わせた切り詰めを各プリセットで使えます。`VC_HYBRID_OV_GPU_POLYPHASE=0` で従来の経路に戻せます。NPU と ROCm の新しい処理は実機未検証です。`VC_HYBRID_EXPERIMENTAL_DECODER=1` で試せます。
+OpenVINO GPU では対応する 40 / 48 kHz デコーダーの多相アップサンプリングと、60 / 80 フレーム窓の受容野に合わせた切り詰めを各プリセットで使えます。`VC_HYBRID_OV_GPU_POLYPHASE=0` で従来の経路に戻せます。NPU と ROCm の新しい処理は実機未検証です。`VC_HYBRID_EXPERIMENTAL_DECODER=1` で試せます。
 
-OpenVINO GPU 各档对支持的 48 kHz 解码器使用多相上采样，60 / 80 帧窗口可按感受野精准裁剪。设 `VC_HYBRID_OV_GPU_POLYPHASE=0` 可恢复原路径。NPU 与 ROCm 的新解码路径未经实机验证，需显式设置 `VC_HYBRID_EXPERIMENTAL_DECODER=1`。
+OpenVINO GPU 各档对支持的 40 / 48 kHz 解码器使用多相上采样，60 / 80 帧窗口可按感受野精准裁剪。设 `VC_HYBRID_OV_GPU_POLYPHASE=0` 可恢复原路径。NPU 与 ROCm 的新解码路径未经实机验证，需显式设置 `VC_HYBRID_EXPERIMENTAL_DECODER=1`。
 
-OpenVINO GPU uses polyphase upsampling on compatible 48 kHz decoders and precise receptive-field cuts for 60/80-frame windows across presets. Set `VC_HYBRID_OV_GPU_POLYPHASE=0` to restore the previous path. Experimental NPU and ROCm paths require `VC_HYBRID_EXPERIMENTAL_DECODER=1`. NPU targets 64 INT8 layers in those windows (offline option `--experimental-decoder`). ROCm protects eight sensitive convolutions from autocast on the mixed-precision PTH path. Neither has been verified on physical target hardware.
+OpenVINO GPU uses polyphase upsampling on compatible 40 or 48 kHz decoders and precise receptive-field cuts for 60/80-frame windows across presets. Set `VC_HYBRID_OV_GPU_POLYPHASE=0` to restore the previous path. Experimental NPU and ROCm paths require `VC_HYBRID_EXPERIMENTAL_DECODER=1`. NPU targets 64 INT8 layers in those windows (offline option `--experimental-decoder`). ROCm protects eight sensitive convolutions from autocast on the mixed-precision PTH path. Neither has been verified on physical target hardware.
 
 ### 内蔵 GPU で CPU の負荷を抑える · 核显低 CPU 占用 · Integrated GPU with light CPU assistance
 
-試すには Server の起動前に `VC_HYBRID_OV_IGPU=1` を設定し、D / F / G の 3 段すべてで同じ OpenVINO 内蔵 GPU（混合精度）を選びます。対応する 48 kHz モデルでは、CPU の使用が許可されていれば、正弦波の生成だけを CPU 1 スレッドで処理します。標準の PT 重みと 3 秒の履歴では、200 ms（G は 400 ms も）で特徴量を再利用できます。200 ms では音高推定の一部を INT8 で実行します。初回の準備は長くなり、声の細部が変わることがあります。既定はオフです。
+試すには Server の起動前に `VC_HYBRID_OV_IGPU=1` を設定し、D / F / G の 3 段すべてで同じ OpenVINO 内蔵 GPU（混合精度）を選びます。対応する 40 / 48 kHz モデルでは、CPU の使用が許可されていれば、正弦波の生成だけを CPU 1 スレッドで処理します。標準の PT 重みと 3 秒の履歴では、200 ms（G は 400 ms も）で特徴量を再利用できます。200 ms では音高推定の一部を INT8 で実行します。初回の準備は長くなり、声の細部が変わることがあります。既定はオフです。
 
-实验开关 `VC_HYBRID_OV_IGPU=1` 在 Server 启动前设置。D / F / G 三阶段需选择同一块 OpenVINO 核显和混合精度。对于支持的 48 kHz 模型，允许使用 CPU 时只把正弦激励交给单线程 CPU。标准 PT 权重、3 秒历史、200 ms 分块（G 还支持 400 ms）可复用内容特征。200 ms 时会尝试音高网络深层 INT8。首次编译更久，声音细节可能变化。默认关闭。
+实验开关 `VC_HYBRID_OV_IGPU=1` 在 Server 启动前设置。D / F / G 三阶段需选择同一块 OpenVINO 核显和混合精度。对于支持的 40 / 48 kHz 模型，允许使用 CPU 时只把正弦激励交给单线程 CPU。标准 PT 权重、3 秒历史、200 ms 分块（G 还支持 400 ms）可复用内容特征。200 ms 时会尝试音高网络深层 INT8。首次编译更久，声音细节可能变化。默认关闭。
 
-Set `VC_HYBRID_OV_IGPU=1` before starting Server to opt in. Select the same integrated OpenVINO GPU with mixed precision for all three stages in D, F or G. For supported 48 kHz models only the sine source runs on one CPU thread when permitted. Standard PT weights and 3 s history allow feature reuse at 200 ms (also 400 ms in G). At 200 ms, the pitch model attempts deep INT8 convolutions. Initial compilation can take longer and voice details may change. Check `integrated`, `refreshFrames`, `phaseDevice`, `deepInt8` and `integratedFallback` in the relevant stages. Unset the flag and restart to restore defaults.
+Set `VC_HYBRID_OV_IGPU=1` before starting Server to opt in. Select the same integrated OpenVINO GPU with mixed precision for all three stages in D, F or G. For supported 40 or 48 kHz models only the sine source runs on one CPU thread when permitted. Standard PT weights and 3 s history allow feature reuse at 200 ms (also 400 ms in G). At 200 ms, the pitch model attempts deep INT8 convolutions. Initial compilation can take longer and voice details may change. Check `integrated`, `refreshFrames`, `phaseDevice`, `deepInt8` and `integratedFallback` in the relevant stages. Unset the flag and restart to restore defaults.
 
 200 ms では、内蔵 GPU に各ストリーム専用の履歴を 2 面用意し、読み出しと書き込みを交互に切り替えます。D / F / G の更新幅は 64 / 48 / 32 フレームで、話し始めの 3 ブロックは 64 フレームです。D と F は励振信号の畳み込みを隣接する区間の行列積に置き換えます。インデックスが 64 MiB 以下なら、混合が 0 でも準備中に読み込むことがあります。混合率は変わりません。
 
@@ -319,6 +329,14 @@ Check `pipelineInfo.stages.rvc.polyphase`, `pipelineInfo.stages.f0.deepInt8` and
 $env:VC_TEST_HUBERT_PT = (Resolve-Path .\hubert_base.pt).Path
 python -m unittest hybrid.tests.test_ov_history
 ```
+
+### 40 kHz · RVC v2 F0
+
+標準の 40 kHz モデルでは、音声の入出力は 48 kHz のままです。TensorRT-RTX は波形の生成に必要な範囲だけを計算します。OpenVINO の実行情報では `sampleCuts` が各段で省いた位置の数、`polyphase` が多相アップサンプリングの適用を示します。CPU の G で量子化の影響を切り分けるには、`VC_HYBRID_OV_CPU_PLAN=floatdecoder` で比較できます。
+
+标准 40 kHz 模型仍使用 48 kHz 音频输入输出。TensorRT-RTX 只合成所需的波形范围。OpenVINO 运行信息里的 `sampleCuts` 表示各级跳过的位置数，`polyphase` 表示是否使用多相上采样。CPU 的 G 档可用 `VC_HYBRID_OV_CPU_PLAN=floatdecoder` 单独对照浮点解码。
+
+Standard 40 kHz models keep 48 kHz audio I/O. TensorRT-RTX limits synthesis to the required waveform region. In OpenVINO diagnostics, `sampleCuts` lists the positions skipped at each stage and `polyphase` indicates polyphase upsampling. To isolate decoder quantization on CPU preset G, compare with `VC_HYBRID_OV_CPU_PLAN=floatdecoder`.
 
 ### 発話の再開 · 静音唤醒 · Wake-up checks
 
