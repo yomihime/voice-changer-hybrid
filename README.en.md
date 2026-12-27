@@ -8,7 +8,7 @@ This source build needs a Server that supports Hybrid 1.20. Stay on Hybrid 1.19 
 
 With Hybrid 1.20, a supported RTX card and a standard 32/40/48 kHz RVC v2 PTH voice with F0, **TensorRT-RTX** alone runs all five presets. Select both components to switch to PyTorch CUDA as well. For older cards such as the RTX 20 series, choose a compatible PyTorch CUDA build.
 
-With both installed, Auto prefers TensorRT-RTX for standard 48 kHz RVC v2 PTH voices with F0, the default embedder, CUDA Graph on and pitch batching off.
+With both installed, Auto prefers TensorRT-RTX for standard 40 or 48 kHz RVC v2 PTH voices with F0. Keep the default embedder, enable CUDA Graph and turn off pitch batching.
 
 Choose **Auto**, **TensorRT-RTX** or **PyTorch CUDA** under **Inference → Runtime**. Auto is a good starting point. A manual choice stays pinned and reports an error if unavailable.
 
@@ -21,6 +21,8 @@ Try a 200 ms block with your usual games open. If playback stays smooth, try 160
 Auto selects the runtime. You choose the quality preset, and it stays put even when a game gets busy.
 
 <a id="presets"></a>
+
+To try compact files, [prepare the weights](WEIGHTS.md#en) in Server and choose a pair in Client → Compute. Your choice stays with you across preset changes.
 
 ## What changes across the five presets?
 

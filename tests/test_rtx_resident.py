@@ -31,6 +31,34 @@ class Layout(TestCase):
                          ["cuMemAlloc_v2", "cuMemcpyHtoD_v2", "cuMemcpyHtoD_v2",
                           "cuStreamSynchronize", "cuMemFree_v2"])
 
+    def test_lazy_projection_upload_is_not_kept_in_host_ram(self):
+        from unittest.mock import Mock, patch
+        from weakref import ref
+        import gc
+
+        def driver(op, *args):
+            if op == "cuMemAlloc_v2":
+                args[0]._obj.value = 4096
+
+        uploads = []
+
+        def load(path):
+            tensor = np.ones(4, np.float16)
+            uploads.append(ref(tensor))
+            return {"one": tensor}
+
+        device = Mock()
+        device.call.side_effect = driver
+        bank = rtx_native._Resident()
+        layout = {"one": np.ones(4, np.float16)}
+        with patch.object(rtx_native, "_projections", side_effect=load):
+            with bank.lease(device, b"a", layout, projections="weights") as first:
+                with bank.lease(device, b"a", layout, projections="weights") as second:
+                    gc.collect()
+                    self.assertIs(first, second)
+                    self.assertEqual(len(uploads), 1)
+                    self.assertIsNone(uploads[0]())
+
     def test_failed_upload_is_never_shared(self):
         from unittest.mock import Mock
 

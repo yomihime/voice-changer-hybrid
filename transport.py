@@ -22,13 +22,15 @@ from starlette.responses import JSONResponse, Response
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 if __package__:
+    from . import front_selection
     from .stream import BLOCKS, preparation
-    from .policy import rtx_preset, gpu_ids
+    from .policy import TORCH_RTX_RATES, rtx_preset, gpu_ids
     from .library import Library
     from .scheduling import Scheduler, Window
 else:
+    import front_selection
     from stream import BLOCKS, preparation
-    from policy import rtx_preset, gpu_ids
+    from policy import TORCH_RTX_RATES, rtx_preset, gpu_ids
     from library import Library
     from scheduling import Scheduler, Window
 
@@ -62,6 +64,7 @@ class Stream:
         self.writer, self.lease = writer, lease
         self.retired = False
         self.epoch = None
+        self.weight_writer = None
         self.revision = 0
         self.binary = False
         self.sequence = 0
@@ -85,7 +88,8 @@ class Stream:
                         if (self.pool or not (self.runtime.policy.enabled or self.runtime.beatrice)
                                 or not self.runtime.allows_profile(profile)):
                             return error("shared_profile")
-                        if profile != self.runtime.profile or pref != self.runtime.preference:
+                        if (profile != self.runtime.profile or pref != self.runtime.preference
+                                or ("@" in setting[1] and setting[1].partition("@")[2] != self.runtime.weights)):
                             reason = self.pool_status(switching=True, profile=profile)["reason"]
                             if reason:
                                 return error(reason)
@@ -110,12 +114,20 @@ class Stream:
                                 self.runtime.update(*setting)
                     else:
                         self.runtime.update(*setting)
+                        if setting[0] in ("hybridProfile", "hybridRuntime", "hybridWindow") and "@" in setting[1]:
+                            self.weight_writer = writer
                 except (ValueError, KeyError, OSError, RecursionError):
                     return error("invalid_setting", 400)
                 except Exception:
                     return error("model_update_failed")
                 return JSONResponse(self.runtime.info)
             try:
+                # A legacy client starting a fresh exclusive stream has no way to
+                # request a weight set. Never inherit another writer's choice.
+                if (not self.pool and self.weight_writer is not None and self.weight_writer != writer
+                        and not self.runtime.beatrice and self.runtime.weights != self.runtime.default_weights):
+                    self.runtime.update("hybridRuntime", self.runtime.preference + "@" + self.runtime.default_weights)
+                    self.weight_writer = None
                 self.runtime.reset()
             except Exception:
                 return error("reset_failed")
@@ -136,16 +148,24 @@ class Stream:
                     or headers.get("x-vcc-writer") != str(self.writer)
                     or revision != (self.revision if self.binary else None)):
                 return error("stale_session")
+            # A different length is the commit signal. Old packets remain legal
+            # throughout preparation. Claim under the transition lock so a timer
+            # cannot expire the candidate between validation and processing.
             if len(pcm) != self.runtime.frames * 2:
-                return error("invalid_audio", 400)
+                live = getattr(self.runtime, "live", None)
+                if not live or not live.claim(len(pcm)):
+                    return error("invalid_audio", 400)
             if self.runtime.engine is None:
                 return error("model_unavailable")
             self.sequence += 1
             received = received if received is not None else started
-            period = self.runtime.frames / 48000
+            period = len(pcm) / 96000
             self.window.due = received + period
             try:
+                previous_weights = getattr(self.runtime, "weights", None)
                 output = self.runtime.process(np.frombuffer(pcm, dtype="<i2").copy())
+                if previous_weights != getattr(self.runtime, "weights", None):
+                    self.weight_writer = self.writer
             finally:
                 self.window.due = None
             finished = time.perf_counter()
@@ -185,6 +205,28 @@ class Stream:
         except WebSocketDisconnect:
             return
 
+    def live_profile(self, headers, data):
+        # Do not call change(). A live switch preserves the transport epoch,
+        # packet sequence and binary revision through the first committed block.
+        with self.lock:
+            if (not self.epoch or data.get("stream_epoch") != self.epoch or self.retired
+                    or headers.get("x-vcc-lease") != self.lease
+                    or headers.get("x-vcc-writer") != str(self.writer)
+                    or not self.accepts(self.writer, self.lease)):
+                return error("stale_session")
+            live = getattr(self.runtime, "live", None)
+            if not live:
+                return error("unsupported_profile")
+            try:
+                if (not data.keys() <= {"request_id", "profile", "stream_epoch", "window", "slot", "weights"}
+                        or any(data.get(k, 0) is None for k in ("window", "slot", "weights"))):
+                    raise ValueError("invalid_request")
+                status = live.request(self.runtime, data.get("request_id"), data.get("profile"), data.get("window"),
+                                      slot=data.get("slot"), weights=data.get("weights"))
+            except ValueError as exc:
+                return error(str(exc))
+            return JSONResponse(status, headers={"Cache-Control": "no-store"})
+
     async def http(self, request):
         path, headers = request.scope["path"], request.headers
         if request.method == "GET" and path == "/_vcc/status":
@@ -199,7 +241,7 @@ class Stream:
             return JSONResponse({**snapshot, "metrics": {**snapshot["metrics"], "workerCpuSeconds": time.process_time()}})
         if request.method == "GET" and path == "/info":
             return JSONResponse(self.runtime.info, headers={"Cache-Control": "no-store"})
-        if request.method != "POST" or path not in ("/reset_audio", "/update_settings", "/test"):
+        if request.method != "POST" or path not in ("/reset_audio", "/update_settings", "/test", "/_vcc/live_profile"):
             return Response(status_code=404)
         if not headers.get("x-vcc-lease") or writer_id(headers) is None:
             return error("session_required")
@@ -209,6 +251,16 @@ class Stream:
             if len(body) + len(chunk) > limit:
                 return error("body_too_large", 413)
             body.extend(chunk)
+        if path == "/_vcc/live_profile":
+            if headers.getlist("x-vcc-control") != ["live-profile"]:
+                return Response(status_code=403)
+            try:
+                data = json.loads(body)
+                if not isinstance(data, dict):
+                    raise ValueError()
+            except (ValueError, RecursionError):
+                return error("invalid_request", 400)
+            return await asyncio.to_thread(self.live_profile, headers, data)
         if path == "/reset_audio":
             return await asyncio.get_running_loop().run_in_executor(self.executor, self.change, headers)
         if path == "/update_settings":
@@ -236,7 +288,7 @@ class Stream:
         elapsed = result[2] - result[1]
         return JSONResponse({"timestamp": stamp, "sequence": sequence, "stream_epoch": epoch,
                              "processing_ms": elapsed * 1000, "worker_queue_ms": (result[1] - arrived) * 1000,
-                             "server_rtf": elapsed * 48000 / self.runtime.frames,
+                             "server_rtf": elapsed * 96000 / len(pcm),
                              "changedVoiceBase64": base64.b64encode(result[0]).decode("ascii")})
 
 
@@ -398,6 +450,8 @@ class Transport(Stream):
         # Cold ORT construction can stall the interpreter for seconds. Other
         # writers must not pay for a model which is not resident.
         base = caller.runtime.parent if caller else base or self.runtime
+        if caller and getattr(caller.runtime, "private_route", False):
+            base = caller.runtime
         if (base.policy.enabled or base.parallel in ("threads", "serial")) and slot != base.slot:
             if slot in base.slots and any(s is not caller for s in self.lanes.copy().values()):
                 voice = base.slots[slot]
@@ -407,7 +461,7 @@ class Transport(Stream):
                     return None
                 if (base.effective == "torch" and getattr(base.engine.runtime, "rtx_model", None) is not None
                         and not voice.needs_export and voice.metadata.get("f0")
-                        and voice.metadata.get("samplingRate") == 48000 and base._key_for(voice) is None):
+                        and voice.metadata.get("samplingRate") in TORCH_RTX_RATES and base._key_for(voice) is None):
                     return base.engine.runtime.cached_decoder(voice.checkpoint, rtx_source=voice.model)
                 return base.engine.runtime.cached_decoder(voice.checkpoint if base.effective == "torch" else voice.model)
         return True
@@ -474,7 +528,7 @@ class Transport(Stream):
             base.routes.pop(profile).close()
             base.publish()
 
-    def session(self, identity, opening, slot=None, profile=None, preference=None):
+    def session(self, identity, opening, slot=None, profile=None, preference=None, weights=None):
         lane, writer, lease = identity
         if opening:
             self._stop_warmup()
@@ -502,6 +556,15 @@ class Transport(Stream):
                                            preference not in ("auto", *self.runtime.policy.runtimes)):
                 return error("shared_profile")
             pref = preference or "auto"
+            if weights is not None:
+                if not self.runtime.policy.enabled or not self.runtime.weight_options:
+                    return error("shared_profile")
+                try:
+                    front_selection.check(self.runtime.weight_options, weights)
+                except ValueError:
+                    return error("shared_profile")
+            else:
+                weights = getattr(self.runtime, "default_weights", front_selection.DEFAULT)
             route_id = profile
             if slot in self.runtime.slots and self.runtime.policy.enabled:
                 voice = self.runtime.slots[slot]
@@ -509,7 +572,10 @@ class Transport(Stream):
                     route_id = self.route_id(voice, profile, pref)
                 except ValueError:
                     return error("shared_profile")
-            if stream is not None and (stream.runtime.preference != pref or slot != stream.runtime.slot):
+            if weights != getattr(self.runtime, "weights", front_selection.DEFAULT):
+                route_id = f"{weights}:{route_id}"
+            if stream is not None and (stream.runtime.preference != pref or slot != stream.runtime.slot
+                                       or getattr(stream.runtime, "weights", front_selection.DEFAULT) != weights):
                 return error("session_busy")
             if stream is None:
                 if writer <= max(self.writer, self.last_writer[lane]):
@@ -518,6 +584,8 @@ class Transport(Stream):
                     return error("session_busy")
                 self.last_writer[lane] = writer
                 self.epoch = None
+                if getattr(self.runtime, "live", None):
+                    self.runtime.cancel_live()
                 try:
                     # Keep CUDA thread-local contexts bounded across reconnects.
                     mode = (self.runtime.parallel if profile == self.runtime.profile
@@ -536,11 +604,16 @@ class Transport(Stream):
                             return error(reason)
                         base = self.runtime if route_id == self.runtime.profile else self.runtime.routes.get(route_id)
                         if base is None:
-                            if self.lanes:
+                            # Allow either order for two simultaneous weight choices before
+                            # the first reset. Never build a new route during live audio.
+                            joining_idle = (profile == self.runtime.profile and slot == self.runtime.slot
+                                            and weights != getattr(self.runtime, "weights", front_selection.DEFAULT)
+                                            and not any(peer.epoch or peer.runtime.count for peer in self.lanes.values()))
+                            if self.lanes and not joining_idle:
                                 return error("shared_cold")
                             try:
                                 base = self.runtime.create_route(profile, preference=pref, route_id=route_id,
-                                                                 slot=slot if ":" in route_id else None)
+                                                                 slot=slot if ":" in route_id else None, weights=weights)
                             except Exception:
                                 return error("shared_profile")
                             self.prepare_slots(base)
@@ -583,7 +656,7 @@ class Transport(Stream):
         identity = self.identity(headers) if lane else None
         stream = self.route(identity) if lane else self
         if scope["type"] == "websocket":
-            if (not authorized or "x-vcc-slot" in headers or "x-vcc-profile" in headers or scope["path"] != "/_vcc/audio"
+            if (not authorized or "x-vcc-weights" in headers or "x-vcc-slot" in headers or "x-vcc-profile" in headers or scope["path"] != "/_vcc/audio"
                     or headers.get("x-vcc-control") != "pcm-v1"
                     or not headers.get("x-vcc-lease") or stream is None or (not lane and self.lanes)):
                 return await send({"type": "websocket.close", "code": 1008})
@@ -607,6 +680,9 @@ class Transport(Stream):
                 # Status polling must not defer configured warmup indefinitely.
                 self._warm_after = min(time.monotonic() + 30, self._warm_limit)
             slot = None
+            weights = headers.get("x-vcc-weights")
+            if weights is not None and (path != "/_vcc/session/open" or len(headers.getlist("x-vcc-weights")) != 1):
+                return await Response(status_code=403)(scope, receive, send)
             preference = headers.get("x-vcc-runtime")
             if preference is not None and (path != "/_vcc/session/open" or len(headers.getlist("x-vcc-runtime")) != 1):
                 return await Response(status_code=403)(scope, receive, send)
@@ -621,7 +697,7 @@ class Transport(Stream):
             if path in ("/_vcc/session/open", "/_vcc/session/close"):
                 if scope["method"] != "POST" or headers.get("x-vcc-control") != "sessions" or not identity:
                     return await Response(status_code=403)(scope, receive, send)
-                response = await asyncio.to_thread(self.session, identity, path.endswith("/open"), slot, profile, preference)
+                response = await asyncio.to_thread(self.session, identity, path.endswith("/open"), slot, profile, preference, weights)
             elif scope["method"] == "GET" and re.fullmatch(r"/_vcc/cover/(0|[1-9][0-9]?|[1-4][0-9]{2})", path):
                 if lane or headers.get("x-vcc-control") != "cover":
                     return await Response(status_code=403)(scope, receive, send)

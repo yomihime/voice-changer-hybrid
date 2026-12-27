@@ -285,6 +285,12 @@ class Worker(unittest.TestCase):
             select.assert_called_once()
             self.assertTrue(select.call_args.kwargs["preview"])
             self.assertEqual(select.call_args.kwargs["chunk"], 60)
+            runtime.weight_options = {"vec": ["full", "v384"], "f0": ["full", "core32"]}
+            transport._predict(5, hint+"@v384.w256")
+            select.assert_called_once()
+            transport._predict(6, hint+"@v384.core32")
+            self.assertEqual(select.call_args.kwargs["weights"], "v384.core32")
+            self.assertEqual(runtime.weights, "full.full")
             self.assertEqual(transport.epoch, "live")
         transport.close()
 

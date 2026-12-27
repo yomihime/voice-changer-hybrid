@@ -110,6 +110,9 @@ class SessionTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(Path, "is_file", return_value=True))
         self.enterContext(patch.object(runtime, "_graph_key", return_value=None))
+        # Synthetic sessions have no file identity. Keep both cache levels
+        # isolated even when the launching Server set a persistent OV path.
+        self.enterContext(patch.object(runtime.ov_gpu, "disk_cache", return_value=None))
         # Session fixtures supply legacy ONNX paths, never checkpoint bytes.
         self.enterContext(patch.object(runtime, "front_path", side_effect=lambda root, stage:
                                      Path(root) / ("rmvpe.onnx" if stage == "f0" else "content_vec_500.onnx")))

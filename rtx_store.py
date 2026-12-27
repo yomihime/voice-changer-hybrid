@@ -12,6 +12,7 @@ _LIMIT = 2048 << 20
 _MAX = 768 << 20
 _MIN_CHUNK = 65536
 _MAX_CHUNK = 1048576
+_TIMEOUT = 1
 
 
 def _parts(data):
@@ -58,7 +59,7 @@ def _decode(blob):
 
 
 def _database(path):
-    db = sqlite3.connect(path, timeout=1)
+    db = sqlite3.connect(path, timeout=_TIMEOUT)
     db.execute("PRAGMA trusted_schema=OFF")
     db.execute("PRAGMA foreign_keys=ON")
     return closing(db)
@@ -93,6 +94,35 @@ def _prune(db):
         db.execute("DELETE FROM chunks WHERE NOT EXISTS (SELECT 1 FROM parts WHERE chunk=chunks.id)")
 
 
+def _payload(db, name, size):
+    # Raw plans occupy one row in the same store, with the same transaction,
+    # digest and eviction budget. Avoid a second full-size Python copy.
+    cursor = db.execute("""SELECT id, length(data), CASE WHEN length(data)<=? THEN data END
+                           FROM parts JOIN chunks ON chunk=id WHERE name=? ORDER BY seq""",
+                        (_MAX_CHUNK + 1, name))
+    output = None
+    position = 0
+    for chunk, length, encoded in cursor:
+        if encoded is None and output is None and length == size + 1:
+            with db.blobopen("chunks", "data", chunk, readonly=True) as blob:
+                if blob.read(1) == b"R":
+                    if cursor.fetchone() is not None:
+                        raise ValueError("Unexpected extra plan chunks")
+                    return blob.read(size)
+        if encoded is None:
+            raise ValueError("Invalid stored chunk length")
+        part = _decode(encoded)
+        if not 0 < len(part) <= min(_MAX_CHUNK, size-position):
+            raise ValueError("Invalid chunk length")
+        if output is None:
+            output = bytearray(size)
+        output[position:position + len(part)] = part
+        position += len(part)
+    if position != size:
+        raise ValueError("Wrong plan size")
+    return output
+
+
 def read(key):
     if not key:
         return None
@@ -110,17 +140,10 @@ def read(key):
         with _database(path) as db:
             db.execute("BEGIN")
             row = db.execute("SELECT size,digest FROM plans WHERE name=?", (key.name,)).fetchone()
-            if not row or not 0 < row[0] <= _MAX:
+            if not row or type(row[0]) is not int or not 0 < row[0] <= _MAX:
                 return None
             size, digest = row
-            cursor = db.execute("""SELECT data FROM parts JOIN chunks ON chunk=id
-                                   WHERE name=? ORDER BY seq""", (key.name,))
-            output = bytearray()
-            for blob, in cursor:
-                part = _decode(blob)
-                if not 0 < len(part) <= min(_MAX_CHUNK, size-len(output)):
-                    return None
-                output.extend(part)
+            output = _payload(db, key.name, size)
             db.commit()
             if len(output) != size or sha256(output).digest() != digest:
                 return None
@@ -129,9 +152,31 @@ def read(key):
             db.execute("PRAGMA busy_timeout=0")
             with suppress(sqlite3.OperationalError), db:
                 db.execute("UPDATE plans SET used=? WHERE name=?", (time_ns(), key.name))
-            return rtx._remember(key, bytes(output))
+            return rtx._remember(key, output)
     except (sqlite3.Error, OSError, TypeError, ValueError, zlib.error):
         return None
+
+
+def discard(key, invalid):
+    # A plan can pass its digest check but still be rejected by TensorRT.
+    # Let the parent's retry see the child's repair without evicting newer hits.
+    with rtx._ram_lock:
+        if rtx._ram.get(key) is invalid:
+            rtx._ram.pop(key, None)
+
+
+def _raw(db, name, data, digest):
+    row = db.execute("SELECT id FROM chunks WHERE digest=?", (digest,)).fetchone()
+    if row:
+        chunk = row[0]
+        db.execute("UPDATE chunks SET data=zeroblob(?) WHERE id=?", (len(data) + 1, chunk))
+    else:
+        chunk = db.execute("INSERT INTO chunks(digest,data) VALUES(?,zeroblob(?))",
+                           (digest, len(data) + 1)).lastrowid
+    with db.blobopen("chunks", "data", chunk) as blob:
+        blob.write(b"R")
+        blob.write(data)
+    db.execute("INSERT INTO parts VALUES(?,0,?)", (name, chunk))
 
 
 def store(key, data):
@@ -149,8 +194,12 @@ def store(key, data):
             _initialize(db)
             with db:
                 db.execute("DELETE FROM plans WHERE name=?", (key.name,))
-                db.execute("INSERT INTO plans VALUES(?,?,?,?)", (key.name, sha256(data).digest(), len(data), time_ns()))
-                for seq, part in enumerate(_parts(data)):
+                digest = sha256(data).digest()
+                db.execute("INSERT INTO plans VALUES(?,?,?,?)", (key.name, digest, len(data), time_ns()))
+                fast = os.environ.get("VC_HYBRID_RTX_FAST") == "1"
+                if fast:
+                    _raw(db, key.name, data, digest)
+                for seq, part in enumerate(() if fast else _parts(data)):
                     digest = sha256(part).digest()
                     row = db.execute("SELECT id FROM chunks WHERE digest=?", (digest,)).fetchone()
                     if row:

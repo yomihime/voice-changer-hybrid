@@ -219,8 +219,9 @@ def _single_row(w, blocks):
     kernels = [block.input[1] for block in blocks if block.op_type == "Conv"
                and block.name.startswith("/rmvpe/model/unet/intermediate/")
                and w[block.input[1]].shape[-2:] == (3, 3)]
-    if (len(set(kernels)) != 32 or [w[k].shape[:2] for k in kernels] !=
-            [(512, 256)] + [(512, 512)] * 31):
+    original = [(512, 256)] + [(512, 512)] * 31
+    narrow = [(256, 256), (512, 256)] + [(256, 512), (512, 256)] * 15
+    if len(set(kernels)) != 32 or [w[k].shape[:2] for k in kernels] not in (original, narrow):
         raise ValueError("Unexpected RMVPE bottleneck layout")
     for key in kernels:
         w[key] = w[key][:, :, 1:2, :].copy()
@@ -278,11 +279,21 @@ def _write(path, data):
         temp.unlink(missing_ok=True)
 
 
-def identity(name, path):
+def checkpoint_digest(name, path):
+    if path.suffix.lower() == ".pth":
+        if __package__:
+            from .front_bank import digest
+        else:
+            from front_bank import digest
+        return digest(name, path)
     digest = ARCHIVES[name][2]
     if _digest(path) != digest:
         raise ValueError(f"Unexpected {path.name} checkpoint")
-    return (PRODUCER + ":" + digest).encode()
+    return digest
+
+
+def identity(name, path):
+    return (PRODUCER + ":" + checkpoint_digest(name, path)).encode()
 
 
 def build(name, path, *, single_row=False, frames=0, refresh=0, split_history=False, projection_only=False):
@@ -290,18 +301,21 @@ def build(name, path, *, single_row=False, frames=0, refresh=0, split_history=Fa
     if name == "vec":
         return _content(w, frames=frames, refresh=refresh, split_history=split_history,
                         projection_only=projection_only)
+    if path.name == "rmvpe_core32.pth":
+        if not single_row:
+            raise ValueError("RMVPE core requires a 32-frame window")
+        return _pitch(w, blocks)
     return _pitch(w, blocks, single_row)
 
 
 def convert(name, path):
     # Keep derived data outside the managed weights and installation receipts.
-    root = path.parent.parent / "cache" / PRODUCER / ARCHIVES[name][2]
+    root = path.parent.parent / "cache" / PRODUCER / checkpoint_digest(name, path)
     target = root / ("content_vec_500.onnx" if name == "vec" else "rmvpe.onnx")
     receipt = target.with_suffix(".sha256")
     if target.is_file() and receipt.is_file() and receipt.read_bytes() == _digest(target).encode():
-        identity(name, path)
         return target
-    data = build(name, path).SerializeToString()
+    data = build(name, path, single_row=path.name == "rmvpe_core32.pth").SerializeToString()
     root.mkdir(parents=True, exist_ok=True)
     _write(target, data)
     _write(receipt, hashlib.sha256(data).hexdigest().encode())

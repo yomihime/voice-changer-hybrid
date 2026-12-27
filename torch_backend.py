@@ -10,6 +10,11 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+if __package__:
+    from .stream import UPSAMPLERS, preparation
+else:
+    from stream import UPSAMPLERS, preparation
+
 
 def _harmonics(net, pitchf, excitation, phase, hop):
     source = net.dec.m_source
@@ -89,29 +94,36 @@ def _standard_residuals(decoder):
 
 
 def _polyphase_bank(decoder):
-    """Pack immutable 48 kHz transposed convolutions with kernel = 2 × stride for HIP."""
+    """Pack immutable RVC v2 transposed convolutions for HIP."""
     if not _standard_residuals(decoder):
         return None
     bank = []
-    for up, step in zip(decoder.ups, (12, 10, 2, 2), strict=True):
-        if (not isinstance(up, torch.nn.ConvTranspose1d) or up.kernel_size != (2 * step,)
-                or up.stride != (step,) or up.padding != (step // 2,) or up.dilation != (1,)
+    if len(decoder.ups) != 4 or not all(isinstance(up, torch.nn.ConvTranspose1d) for up in decoder.ups):
+        return None
+    layout = UPSAMPLERS.get(math.prod(up.stride[0] for up in decoder.ups))
+    if not layout:
+        return None
+    for up, (step, kernel, start) in zip(decoder.ups, layout, strict=True):
+        if (up.kernel_size != (kernel,) or up.stride != (step,) or up.padding != (start,) or up.dilation != (1,)
                 or up.output_padding != (0,) or up.groups != 1 or up.bias is None):
             return None
-        w = up.weight.detach().reshape(up.in_channels, up.out_channels, 2, step)
+        w = up.weight.detach()
+        if kernel != 2 * step:
+            w = F.pad(w, (0, 2 * step - kernel))
+        w = w.reshape(up.in_channels, up.out_channels, 2, step)
         # F.linear consumes [left channels, right channels] for each position.
         packed = w.permute(3, 1, 2, 0).flip(2).reshape(step * up.out_channels, -1).contiguous()
-        bank.append((packed, up.bias.detach().repeat(step), step))
+        bank.append((packed, up.bias.detach().repeat(step), step, start))
     return tuple(bank)
 
 
 def _polyphase_up(x, packed):
-    weight, bias, step = packed
+    weight, bias, step, start = packed
     length = x.shape[-1]
     adjacent = torch.cat((F.pad(x, (1, 0)), F.pad(x, (0, 1))), dim=1)
     y = F.linear(adjacent.transpose(1, 2), weight, bias)
     y = y.reshape(x.shape[0], (length + 1) * step, -1)
-    return y[:, step // 2:step // 2 + length * step].transpose(1, 2)
+    return y[:, start:start + length * step].transpose(1, 2)
 
 
 def _hip_synthesis(decoder, bank, latent, wave, g):
@@ -226,7 +238,12 @@ def _decoder(path, device, level, tail, previous=None, *, cuda_graph=False, stri
         cpt, meta = load_checkpoint(path)
         if meta["embChannels"] != 768 or cpt["config"][2] != 192:
             raise ValueError("Expected an RVC v2 decoder with 192 latent channels")
-        net = inference_model(cpt, False, meta, device=device)
+        if getattr(preparation.local, "live", None):
+            net = inference_model(cpt, False, meta, device="cpu")
+            with preparation.device_step():
+                net.to(device)
+        else:
+            net = inference_model(cpt, False, meta, device=device)
         if cuda_graph or torch.version.hip:
             for layer in net.enc_p.encoder.attn_layers:
                 layer.compact_relative = True
@@ -246,7 +263,7 @@ def _decoder(path, device, level, tail, previous=None, *, cuda_graph=False, stri
     waveform_tf32 = bool(waveform_tf32 and cuda_graph and strict and not level
                          and meta["f0"] and residuals is None)
     poly = None
-    if (torch.version.hip and meta["f0"] and hop == 480 and level == "d"
+    if (torch.version.hip and meta["f0"] and hop in UPSAMPLERS and level == "d"
             and os.environ.get("VC_HYBRID_EXPERIMENTAL_DECODER") == "1"):
         poly = _polyphase_bank(net.dec)
     ports = {"feats", "p_len", "sid"}
@@ -421,6 +438,9 @@ def _capture(name, fn, inputs, device, strict):
             inputs["noise"] = [1, 192, fn.flow_frames]
             slices["noise"] = (Ellipsis, slice(-fn.flow_frames, None))
     with _capture_lock, torch.cuda.device(device), torch.inference_mode():
+        # The preparation gate excludes replay during capture. Keep inputs,
+        # capture, replay and the allocator on the same per-stage stream.
+        live = not torch.version.hip and getattr(preparation.local, "live", None) is not None
         stream = _stage_stream(device, name)
         stream.wait_stream(torch.cuda.current_stream())
         graph = torch.cuda.CUDAGraph()
@@ -441,8 +461,19 @@ def _capture(name, fn, inputs, device, strict):
                 for _ in range(3):
                     fn(**data)
                 stream.synchronize()
-                with torch.cuda.graph(graph, stream=stream):
-                    output = fn(**data).float()
+                if live:
+                    # torch.cuda.graph also synchronizes the whole device, collects
+                    # Python garbage and empties the global allocator. Only wait for
+                    # this warm-up stream and keep other lanes out of capture mode.
+                    with preparation.device_step():
+                        graph.capture_begin(capture_error_mode="thread_local")
+                        try:
+                            output = fn(**data).float()
+                        finally:
+                            graph.capture_end()
+                else:
+                    with torch.cuda.graph(graph, stream=stream):
+                        output = fn(**data).float()
         finally:
             if matmul is not None:
                 matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = old

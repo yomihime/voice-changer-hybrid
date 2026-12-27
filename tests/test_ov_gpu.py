@@ -113,6 +113,31 @@ class OpenVinoRoutes(unittest.TestCase):
         core.available_devices.append("GPU.5")
         self.assertEqual([x["id"] for x in ov_gpu.cards(core)], [5])
 
+    def test_phase_uses_the_model_clock_while_noise_uses_the_lane_clock(self):
+        try:
+            import openvino as ov
+        except ImportError:
+            self.skipTest("OpenVINO not installed")
+        import numpy as np
+
+        ops = ov.opset13
+        for hop, wrong_hop in ((400, 480), (480, 400)):
+            pitch = ops.parameter([1, 2], ov.Type.f32, name="pitchf")
+            phase = ops.parameter([1, 1, 1], ov.Type.f32, name="phase")
+            noise = ops.parameter([1, 960, 1], ov.Type.f32, name="excitation")
+            for node in (pitch, phase, noise):
+                node.output(0).get_tensor().set_names({node.friendly_name})
+            signal = ops.reshape(pitch, np.array([1, 2, 1], np.int64), False)
+            angle = ops.tile(ops.add(signal, phase), np.array([1, hop, 1], np.int64))
+            raw = ops.slice(noise, *[np.array([i], np.int64) for i in (0, 2 * hop, 1, 1)])
+            model = ov.Model([ops.add(ops.sin(angle), raw)], [pitch, phase, noise])
+            with self.assertRaises(ValueError):
+                ov_gpu.split_sine(model, ov, hop=wrong_hop)
+            source, body = ov_gpu.split_sine(model, ov, hop=hop)
+            self.assertEqual(list(source.output(0).shape), [1, 2 * hop, 1])
+            self.assertEqual(list(body.input("sine_fp").shape), [1, 2 * hop, 1])
+            self.assertEqual(list(body.input("excitation").shape), [1, 960, 1])
+
     def test_graph_equivalence(self):
         try:
             import openvino as ov

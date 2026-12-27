@@ -13,8 +13,17 @@ DIGESTS = {
 }
 
 
+def _upload(value, device):
+    if __package__:
+        from .stream import preparation
+    else:
+        from stream import preparation
+    with preparation.device_step():
+        return value.to(device)
+
+
 def load(name, path, device, level):
-    if path.suffix.lower() == ".pt":
+    if path.suffix.lower() in (".pt", ".pth"):
         if __package__:
             from .front_weights import read
         else:
@@ -30,7 +39,7 @@ def load(name, path, device, level):
             value = torch.from_numpy(array)
             if k in half:
                 value = value.half()
-            weights[k] = value if any(t + "_proj" in k for t in "qkv") else value.to(device)
+            weights[k] = value if any(t + "_proj" in k for t in "qkv") else _upload(value, device)
         if name == "vec":
             _pack_qkv(weights, device)
             return _content(weights, level, True)
@@ -57,7 +66,7 @@ def load(name, path, device, level):
             cpu = torch.from_numpy(numpy_helper.to_array(v).copy())
             value = cpu.half() if v.name in half else cpu
             pending = packed and any(k + "_proj" in v.name for k in "qkv")
-            weights[v.name] = value if pending else value.to(device)
+            weights[v.name] = value if pending else _upload(value, device)
     if name == "vec":
         if packed:
             _pack_qkv(weights, device)
@@ -72,7 +81,7 @@ def _pack_qkv(weights, device):
         for pattern in (f"/hubert/encoder/layers.{i}/attention/{{}}_proj/Transpose_output_0",
                         f"hubert.encoder.layers.{i}.attention.{{}}_proj.bias"):
             parts = [weights.pop(pattern.format(k)) for k in "qkv"]
-            weights[pattern.format("qkv")] = torch.cat(parts, dim=-1).to(device)
+            weights[pattern.format("qkv")] = _upload(torch.cat(parts, dim=-1), device)
 
 
 def _tiled_stride2(x, weight):
@@ -105,7 +114,7 @@ def _content(w, level, packed=False):
                 x = F.conv1d(x, weight, stride=2 if i else 5)
             if not i:
                 base = "/hubert/feature_extractor/conv_layers.0/layer_norm/Unsqueeze"
-                x = F.group_norm(x, 512, w[base + "_output_0"].flatten(),
+                x = F.group_norm(x, x.size(1), w[base + "_output_0"].flatten(),
                                  w[base + "_1_output_0"].flatten())
             x = F.gelu(x)
         x = norm(x.transpose(1, 2), "hubert.feature_projection.layer_norm")
@@ -176,7 +185,7 @@ def _operator(node, w, *, fast=False):
                 return F.conv2d(x, weight, *bias, padding=1)
 
             return project
-        return lambda x: output(F.conv2d(x.to(weight.dtype), weight, *bias, padding=weight.size(-1)//2))
+        return lambda x: output(F.conv2d(x.to(weight.dtype), weight, *bias, padding=(weight.size(-2)//2, weight.size(-1)//2)))
     if op == "BatchNormalization":
         scale, bias, mean, var = (w[k] for k in node.input[1:])
         return lambda x: F.batch_norm(x, mean, var, scale, bias)

@@ -1,7 +1,10 @@
 """48 kHz mono timeline. Only the decoder view loses its leading context."""
+from contextlib import contextmanager
 from dataclasses import dataclass
 from math import pi, gcd
 from functools import lru_cache, wraps
+from pathlib import Path
+import re
 import threading
 
 import numpy as np
@@ -12,9 +15,46 @@ class Preparation:
     def __init__(self):
         self.send = None
         self.local = threading.local()
+        self._cuda = threading.Condition()
+        self._lanes = 0
+        self._building = False
+
+    @contextmanager
+    def playback(self):
+        # Active streams still run concurrently. A background upload or
+        # graph capture may take the device only in a gap between packets.
+        with self._cuda:
+            self._lanes += 1
+            self._cuda.wait_for(lambda: not self._building)
+        try:
+            yield
+        finally:
+            with self._cuda:
+                self._lanes -= 1
+                self._cuda.notify_all()
+
+    @contextmanager
+    def device_step(self):
+        if not getattr(self.local, "live", None):
+            yield
+            return
+        with self._cuda:
+            while self._lanes or self._building:
+                self.local.live("wait", "", 0, 0)
+                self._cuda.wait(.1)
+            self._building = True
+        try:
+            yield
+        finally:
+            with self._cuda:
+                self._building = False
+                self._cuda.notify_all()
 
     def step(self, phase, stage=""):
-        if self.send and getattr(self.local, "active", False):
+        live = getattr(self.local, "live", None)
+        if live:
+            live(phase, stage, *getattr(self.local, "count", (0, 0)))
+        elif self.send and getattr(self.local, "active", False):
             self.send(phase, stage, *getattr(self.local, "count", (0, 0)))
 
     def track(self, function):
@@ -59,6 +99,13 @@ WSOLA_STEP = 2 * 48
 # A 20 ms feature hop separates the expanded unit grid from the input end.
 ENVELOPE_LAG = 2 * HOP
 DECODER_HISTORY = 400 * 48
+# Native samples per 10 ms -> (stride, kernel width, symmetric padding).
+# These are the two validated four-stage RVC v2 generators.
+UPSAMPLERS = {
+    400: ((10, 16, 3), (10, 16, 3), (2, 4, 1), (2, 4, 1)),
+    480: ((12, 24, 6), (10, 20, 5), (2, 4, 1), (2, 4, 1)),
+}
+SAMPLE_CUTS_40K = (100, 1600, 3400, 6800)
 # A/E/D/F/G caps across RVC runtimes. Smaller extra windows still take priority.
 TIER_HISTORY_MS = {"A": 9960, "E": 2960, "D": 1600, "F": 800, "G": 400}
 CUDA_HISTORY_MS = TIER_HISTORY_MS  # Compatibility with earlier tooling.
@@ -80,6 +127,18 @@ CONTEXTS = tuple(ms * 48 for ms in (160, 240, 320, 480, 640, 800, 1000, 1200, 15
 OVERLAPS = tuple(ms * 48 for ms in (10, 20, 30, 40, 50, 60, 70, 80, 85, 90, 100))
 GRAPH_FRAMES = frozenset(block + extra - GRAPH_PREFIX + FADE_RESERVE
                          for block in BLOCKS for extra in CONTEXTS) | frozenset(BLOCKS)
+
+
+def native_grid(path):
+    """Cache hint only. The graph pass verifies the actual sampling grid."""
+    # Our converter emits the grid first and writes metadata after the weights.
+    # Also recognize old 40 kHz exports before adding their explicit sources.
+    with Path(path).open("rb") as stream:
+        if b"vc_excitation_grid" in stream.read(8192):
+            return True
+        size = stream.seek(0, 2)
+        stream.seek(max(0, size - 8192))
+        return re.search(rb'"samplingRate"\s*:\s*40000\b', stream.read(8192)) is not None
 
 
 @dataclass(frozen=True)
@@ -575,6 +634,22 @@ class Timeline:
         if decoded.size not in (self.window.decoded * HOP, self.window.waveform * HOP):
             raise ValueError("Expected a 48 kHz RVC v2 window")
         overlap = self.window.overlap
+        fade = self.fade
+        if self.tail is not None and len(self.tail) != overlap:
+            # The pending waveform is on the previous sample clock. Changing
+            # its look-ahead in one step can repeat or remove a consonant.
+            # Let the SOLA search follow a small shift on each voiced block.
+            previous = len(self.tail)
+            step = min(SEARCH // 3, n // 20, previous // 5)
+            if not self.tail.any() and not decoded.any():
+                self.tail = np.zeros(overlap, dtype=self.tail.dtype)
+            else:
+                overlap = min(previous + step, max(previous - step, overlap))
+                if overlap < previous:
+                    self.tail = self.tail[:overlap]
+                else:
+                    self.tail = np.pad(self.tail, (0, overlap-previous))
+                fade = np.sin(np.linspace(0, pi / 2, overlap, dtype=np.float32)) ** 2
         wet = decoded.reshape(-1)
         if mode == "rms":
             # Samples before the search window affect the envelope but cannot
@@ -613,13 +688,13 @@ class Timeline:
         self.wsola = False
         self.fade_samples = overlap
         if self.tail is None:
-            block[:overlap] *= self.fade
+            block[:overlap] *= fade
         else:
             repaired = _repair_overlap(self.tail, search, offset)
             if repaired is not None:
                 block[:overlap] = repaired
                 self.wsola = True
-            mixed = self.tail * (1 - self.fade) + block[:overlap] * self.fade
+            mixed = self.tail * (1 - fade) + block[:overlap] * fade
             if adaptive and not self.wsola:
                 proposal = _period_fade(self.tail, block[:overlap])
                 if proposal:

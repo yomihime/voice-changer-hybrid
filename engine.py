@@ -1,5 +1,6 @@
 """Device-independent, single-owner RVC v2 streaming engine."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
@@ -79,6 +80,31 @@ def _correct_octaves(hz, audio):
 INDEX_PREWARM_BYTES = 64 * 1024 * 1024
 
 
+@contextmanager
+def _index_threads(runtime, index, rows):
+    # On RTX even a 16-row IVF query can leave a full OpenMP team spinning
+    # across callbacks. That starves live audio while preparing another graph.
+    # Bound only the calling lane's search and reconstruction. Do not change
+    # the search range, nprobe, or another runtime's CPU thread selection.
+    # Native wraps Runtime as .route. On Runtime itself .route is a device tuple.
+    route = runtime if hasattr(runtime, "rtx_model") else getattr(runtime, "route", None)
+    if getattr(route, "rtx_model", None) is not None and getattr(index, "nprobe", None) == 1:
+        import faiss
+        if type(index) is faiss.IndexIVFFlat:
+            cap = 1 if rows <= 64 else 2
+            if index.nlist > 512 or index.ntotal > 512 * index.nlist:
+                cap = 4
+            previous = faiss.omp_get_max_threads()
+            if previous > cap:
+                faiss.omp_set_num_threads(cap)
+                try:
+                    yield
+                finally:
+                    faiss.omp_set_num_threads(previous)
+                return
+    yield
+
+
 class _Indexes:
     """Lanes in one engine family can share a fully initialized CPU index."""
 
@@ -140,15 +166,19 @@ class Engine:
         self.last = {}
         self._silent_pitch = None
 
+    def detach(self):
+        """Transfer ownership of the runtime only, never a lane's audio."""
+        self.reset()
+        self._index = None
+        if self._worker is not None:
+            self._worker.shutdown(wait=True)
+            self._worker = None
+        self.closed = True
+        return self.runtime
+
     def close(self):
         if not self.closed:
-            self.reset()
-            self._index = None
-            if self._worker is not None:
-                self._worker.shutdown(wait=True)
-                self._worker = None
-            self.runtime.close()
-            self.closed = True
+            self.detach().close()
 
     def info(self):
         return {**self.runtime.info(), "stream": dict(self.last), "externalSources": self._external}
@@ -230,13 +260,14 @@ class Engine:
             self._index = self._indexes.load(self.index_path)
         # Inverse-distance weights only apply to FAISS METRIC_L2.
         adaptive = self.adaptive_index and getattr(self._index, "metric_type", None) == 1
-        dist, ids = self._index.search(np.ascontiguousarray(units), 4 if adaptive else 1)
-        if (ids[:, 0] < 0).any():
-            raise ValueError("No matching RVC index entry")
-        batch = getattr(self._index, "reconstruct_batch", None)
-        rows = np.where(ids < 0, ids[:, :1], ids).ravel() if adaptive else ids[:, 0]
-        vectors = (batch(rows) if batch is not None else
-                   np.stack([self._index.reconstruct(int(i)) for i in rows]))
+        with _index_threads(self.runtime, self._index, len(units)):
+            dist, ids = self._index.search(np.ascontiguousarray(units), 4 if adaptive else 1)
+            if (ids[:, 0] < 0).any():
+                raise ValueError("No matching RVC index entry")
+            batch = getattr(self._index, "reconstruct_batch", None)
+            rows = np.where(ids < 0, ids[:, :1], ids).ravel() if adaptive else ids[:, 0]
+            vectors = (batch(rows) if batch is not None else
+                       np.stack([self._index.reconstruct(int(i)) for i in rows]))
         if not adaptive:
             return vectors
         # Sparse IVF lists can return fewer than k matches. Bound the

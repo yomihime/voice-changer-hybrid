@@ -15,6 +15,22 @@ _lock = threading.Lock()
 _ranges = {}
 
 
+def calibration_snapshot():
+    """Small host-only maxima measured with synthetic probes. No voice data."""
+    with _lock:
+        return list(_ranges.items())
+
+
+def reuse_calibration(records):
+    # Matrices still undergo the normal checkpoint, producer, OV version
+    # and shape checks in compile_content before any limits are consumed.
+    with _lock:
+        for key, limits in records:
+            if (len(key) == 4 and key[1] == front_graph.PRODUCER and key[3] in (165, 175)
+                    and len(limits) == 24 and all(0.2 < x < 1000 for x in limits.values())):
+                _ranges.setdefault(tuple(key), limits)
+
+
 def probes(samples):
     # Synthetic voiced sweeps, changing harmonics and broadband transients.
     rng = np.random.default_rng(713)
@@ -112,7 +128,7 @@ def compile_content(core, path, threads, incremental, *, units=165, refresh=32):
                                      split_history=True, projections=proj, shared=shared)
         return core.read_model(model=graph.SerializeToString(), weights=b"")
 
-    key = (front_graph.ARCHIVES["vec"][2], front_graph.PRODUCER, ov.get_version(), units)
+    key = (front_graph.checkpoint_digest("vec", path), front_graph.PRODUCER, ov.get_version(), units)
     with _lock:
         if key not in _ranges:
             _ranges[key] = calibrate(core, build(False), proj, ov, cfg)

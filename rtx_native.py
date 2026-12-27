@@ -5,6 +5,7 @@ Only local, trusted Hybrid decoder exports with external sources are supported.
 """
 import ctypes as ct
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from copy import copy
@@ -12,24 +13,26 @@ from hashlib import sha256
 from math import prod
 from pathlib import Path
 from threading import Lock, RLock
+from types import SimpleNamespace
 from weakref import WeakValueDictionary
 
 import numpy as np
 
-from . import engine, rtx, runtime, rtx_store
+from . import engine, rtx, runtime, rtx_compile, rtx_store
 from .stream import preparation
 
 
 class BuildProgress:
     """Serialize parallel builder events. Report only fully completed stages."""
-    def __init__(self, missing):
+    def __init__(self, missing, report=None):
+        self.report = report
         self.send = preparation.send if getattr(preparation.local, "active", False) else None
         self.lock = Lock()
         self.pending = dict.fromkeys(missing, "cache")
         self.last = None
 
     def __call__(self, stage, phase):
-        if not self.send:
+        if not self.send and not self.report:
             return
         with self.lock:
             if phase == "done":
@@ -42,7 +45,10 @@ class BuildProgress:
             else:
                 event = "warm", "", 3, 3
             if self.last != event:
-                self.send(*event)
+                if self.send:
+                    self.send(*event)
+                if self.report:
+                    self.report(event[0], event[2], event[3])
                 self.last = event
 
 
@@ -53,10 +59,29 @@ PORTS = {"vec": {"audio"}, "f0": {"waveform", "threshold"},
          "rvc": {"feats", "p_len", "pitch", "pitchf", "sid", "noise", "phase", "excitation"}}
 
 
+def _projection_layout():
+    # The tensor geometry is fixed by the verified HuBERT L12 checkpoint.
+    # A second tier can bind resident matrices without reading ~162 MiB.
+    dtype = np.dtype("<f2")
+    shapes = ((768, 768),) * 4 + ((768, 3072), (3072, 768))
+    return {f"vc_resident_{i}": SimpleNamespace(shape=shape, dtype=dtype,
+                                               nbytes=prod(shape) * dtype.itemsize)
+            for i, shape in enumerate(shapes * 12)}
+
+
 def _projections(path):
     """Load only the 72 external L12 matrices on a verified PT plan hit."""
     from .front_weights import ARCHIVES
     from zipfile import ZipFile
+
+    if path.suffix.lower() == ".pth":
+        from .front_bank import arrays
+        projections = {}
+        arrays("vec", path, projections)
+        names = ("attention.q_proj", "attention.k_proj", "attention.v_proj", "attention.out_proj",
+                 "feed_forward.intermediate_dense", "feed_forward.output_dense")
+        return {f"vc_resident_{j*6+i}": projections[f"hubert.encoder.layers.{j}.{key}.weight"].T.copy()
+                for j in range(12) for i, key in enumerate(names)}
 
     # The archive stores K,V,Q. Binding order follows the Q,K,V MatMuls
     # in front_graph._content, then output projection and the two FFNs.
@@ -88,12 +113,16 @@ class _Resident:
         self.entries = {}
 
     @contextmanager
-    def lease(self, device, checkpoint, weights):
+    def lease(self, device, checkpoint, weights, *, projections=None):
         # Only called for verified PT checkpoints. The layout is part of
         # the key so a different graph may reorder its inputs safely.
         key = checkpoint, tuple((k, a.shape, a.dtype.str) for k, a in weights.items())
         with self.lock:
             if key not in self.entries:
+                if projections is not None:
+                    weights = _projections(projections)
+                    if tuple((k, a.shape, a.dtype.str) for k, a in weights.items()) != key[1]:
+                        raise ValueError("Unexpected projection layout")
                 offsets, size = _offsets({k: a.nbytes for k, a in weights.items()})
                 base = P()
                 device.call("cuMemAlloc_v2", ref(base), S(size))
@@ -109,6 +138,10 @@ class _Resident:
                     device.call("cuMemFree_v2", base)
                     raise
                 self.entries[key] = [base, pointers, 0]
+                # A contextmanager retains its locals until the graph closes.
+                # Release the upload buffers as soon as the device owns them.
+                del src, a
+            del weights
             entry = self.entries[key]
             entry[2] += 1
         try:
@@ -163,12 +196,16 @@ class _Device:
             previous = P()
             self.call("cuCtxPopCurrent_v2", ref(previous))
 
+    def memory(self):
+        free, total = S(), S()
+        with self.current():
+            self.call("cuMemGetInfo_v2", ref(free), ref(total))
+        return free.value, total.value
+
     def headroom(self, reserve=False):
         try:
-            free, total = S(), S()
-            with self.current():
-                self.call("cuMemGetInfo_v2", ref(free), ref(total))
-            return free.value >= max(2048 << 20, total.value // 12) + ((1024 << 20) if reserve else 0)
+            free, total = self.memory()
+            return free >= max(2048 << 20, total // 12) + ((1024 << 20) if reserve else 0)
         except (OSError, RuntimeError):
             return False
 
@@ -177,7 +214,10 @@ class _Device:
 
 
 class _Stage:
-    def __init__(self, device, name, path, frames, tail, level, refresh=None, projection_only=False):
+    def __init__(self, device, name, path, frames, tail, level, refresh=None, projection_only=False,
+                 *, require_hit=False):
+        self.retiring = False
+        self.require_hit = require_hit
         self.pipeline = self.rebuild = self.saved = None
         self.seed = self.owner = None
         self.projection_only = projection_only or refresh == "conv"
@@ -192,7 +232,8 @@ class _Stage:
             device.call("cuStreamCreate", ref(self.stream), 1)
             self.resources.callback(device.call, "cuStreamDestroy_v2", self.stream)
             if refresh:
-                self.seed = _Stage(device, name, path, frames, tail, level, 0, self.projection_only)
+                self.seed = _Stage(device, name, path, frames, tail, level, 0, self.projection_only,
+                                   require_hit=require_hit)
                 if self.seed.saved is not None:
                     self.seed.saved.result()
                     self.seed.saved = None
@@ -208,9 +249,19 @@ class _Stage:
         if self.pipeline:
             self.pipeline.close()
             self.pipeline = None
+        # The binding destructors can monopolize the interpreter for
+        # consecutive frames. Give surviving lanes time to submit work
+        # between context, engine and allocation teardown, off the audio path.
+        if self.retiring:
+            rtx_compile.pace_cleanup()
         self.context = self.jit = self.config = None
+        if self.retiring and not rtx_compile.pace_cleanup():
+            time.sleep(.012)
         self.compiled = self.engine = self.runtime = None
+        if self.retiring:
+            time.sleep(.012)
         if self.seed:
+            self.seed.retiring = self.retiring
             self.seed.close()
             self.seed = None
         self.resources.close()
@@ -238,8 +289,8 @@ class _Stage:
         shapes = runtime.input_shapes(name, frames, PORTS[name])
         output = runtime.OUTPUTS[name]
         key = rtx._plan_key(trt.__version__, self.device.uid, name, frames, tail,
-                            rtx.trim_residuals(tail, level), level)
-        checkpoint = name in ("vec", "f0") and path.suffix.lower() == ".pt"
+                            rtx.trim_residuals(tail, level), level, path=path)
+        checkpoint = name in ("vec", "f0") and path.suffix.lower() in (".pt", ".pth")
         digest = sha256(repr(("standalone-v1", key, shapes, checkpoint)).encode())
         if self.refresh is not None:
             units = shapes["audio"][1] // 320
@@ -253,7 +304,7 @@ class _Stage:
         single = rtx.single_row(name, path, frames)
         if single:
             digest.update(b"rmvpe-single-row-v1")
-        compact = (name == "f0" and checkpoint and not single and level in (None, "a")
+        compact = (name == "f0" and path.name == "rmvpe.pt" and not single and level in (None, "a")
                    and os.environ.get("VC_HYBRID_RTX_COMPACT_F0") == "1")
         if compact:
             digest.update(b"rmvpe-resident-v1")
@@ -267,6 +318,7 @@ class _Stage:
         target = Path(folder) / (digest.hexdigest() + ".rtx") if folder else None
         # Acquisitions are serialized per pool. The three parallel builders
         # have disjoint keys. Never share execution contexts via this map.
+        plan = None
         self.compiled = self.device.compiled.get(digest.digest())
         if self.compiled is not None:
             self.logger = self.compiled.logger
@@ -274,13 +326,21 @@ class _Stage:
             self.engine = self.compiled.engine
         else:
             plan = rtx_store.read(target)
+            if plan:
+                rtx_compile.before_load()
             self.runtime = trt.Runtime(self.logger)
             self.engine = self.runtime.deserialize_cuda_engine(plan) if plan else None
+        if self.require_hit and not self.engine:
+            if plan:
+                rtx_store.discard(target, plan)
+            raise rtx_compile.Miss("Missing RTX plan")
         self.device.progress(name, "transfer" if self.engine else "compile")
         weights = {}
+        projections = None
         if name == "vec":
             if self.engine and checkpoint:
-                weights = _projections(path)
+                weights = _projection_layout()
+                projections = path
             else:
                 if self.refresh is not None:
                     graph = front_graph.build(name, path, frames=units, refresh=self.refresh,
@@ -316,12 +376,18 @@ class _Stage:
         self.jit = self.config.create_runtime_cache()
         cache = target.with_name(sha256(digest.digest() + b'jit').hexdigest() + ".rtx") if target else None
         blob = rtx_store.read(cache)
-        self.pending = None if blob and self.jit.deserialize(blob) else cache
+        restored = blob and self.jit.deserialize(blob)
+        if self.require_hit and not restored:
+            if blob:
+                rtx_store.discard(cache, blob)
+            raise rtx_compile.Miss("Missing RTX runtime cache")
+        self.pending = None if restored else cache
         self.config.set_runtime_cache(self.jit)
         self.config.cuda_graph_strategy = (trt.CudaGraphStrategy.DISABLED if self.device.capture
                                            else trt.CudaGraphStrategy.WHOLE_GRAPH_CAPTURE)
         if name != "f0":
             self.config.set_execution_context_allocation_strategy(trt.ExecutionContextAllocationStrategy.USER_MANAGED)
+        rtx_compile.before_load()
         self.context = self.engine.create_execution_context(self.config)
         if not self.context:
             raise RuntimeError("TensorRT-RTX context unavailable")
@@ -361,7 +427,8 @@ class _Stage:
             for k, a in weights.items():
                 if k not in sizes or a.nbytes != sizes[k] or a.dtype != tensors[k][1]:
                     raise ValueError(f"Invalid resident binding for {k}")
-            shared = self.resources.enter_context(self.device.resident.lease(self.device, identity, weights))
+            shared = self.resources.enter_context(self.device.resident.lease(
+                self.device, identity, weights, projections=projections))
         if self.refresh:
             # The seed output doubles as the fixed-address cache consumed by
             # graph replay. Don't change the shared immutable projection bank.
@@ -488,99 +555,167 @@ class _Pool:
     """Lease the fixed-shape front ends and one decoder per model to independent timelines."""
 
     def __init__(self, ordinal):
+        self.ordinal = ordinal
         self.lock = Lock()
+        self.builders = Lock()
+        self.preparing = Lock()
+        self.loading = False
         self.closed = False
         self.stages = {}
         self.device = _Device(ordinal)
 
-    @contextmanager
-    def _current(self):
-        if self.closed:
-            raise RuntimeError("RTX pool has closed")
-        with self.device.current():
-            yield
-
     def _build(self, args):
         with self.device.current():
-            stage = _Stage(self.device, *args)
-            self.device.progress(args[0], "done")
+            self.batch.check()
+            stage = self._load(args)
+            try:
+                self.batch.check()
+                self.device.progress(args[0], "done")
+            except BaseException:
+                stage.close()
+                raise
             return stage
 
+    def _load(self, args):
+        if self.batch.isolate:
+            try:
+                return _Stage(self.device, *args, require_hit=True)
+            except rtx_compile.Miss:
+                pass
+            self.device.progress(args[0], "compile")
+            try:
+                self.batch.compile(args)
+            except (OSError, RuntimeError) as exc:
+                if self.batch.live:
+                    raise rtx_compile.Unavailable(str(exc)) from exc
+                # At startup a read-only cache or denied child launch must
+                # still allow normal in-process compilation.
+            if self.batch.live:
+                return _Stage(self.device, *args, require_hit=True)
+        return _Stage(self.device, *args)
+
+    @staticmethod
+    def _requests(route):
+        keys, requests = {}, {}
+        for name, length in (("vec", route.frames), ("f0", route.pitch_frames), ("rvc", route.decoder_frames)):
+            path = route.paths[name]
+            level = route._rtx_level(name, length)
+            tail = route._waveform if name == "rvc" else None
+            key = name, path.resolve(), length, tail, level
+            refresh = getattr(route, "refresh", None) if name == "vec" else None
+            if refresh:
+                if refresh != "conv":
+                    # Incremental attention already crops the queries.
+                    level = None
+                key = name, path.resolve(), length, tail, level, refresh
+            if name == "f0":
+                # Distinct feature graphs should not queue behind one pitch
+                # context. Only their immutable kernels need to be shared.
+                key += (keys["vec"], os.environ.get("VC_HYBRID_RTX_COMPACT_F0"))
+            if name == "rvc":
+                # A captured decoder graph refers to both front ends.
+                key += (keys["vec"], keys["f0"], os.environ.get("VC_HYBRID_TRIM_RESIDUALS"))
+            keys[name] = key
+            requests[name] = (name, path, length, tail, level) + ((refresh,) if refresh else ())
+        return keys, requests
+
+    def _pin(self, keys):
+        if self.closed:
+            raise RuntimeError("RTX pool has closed")
+        stages = {name: self.stages[key] for name, key in keys.items() if key in self.stages}
+        for stage in stages.values():
+            stage.users += 1
+        return stages
+
     def acquire(self, route, *, cached_only=False):
-        with self.lock, self._current():
-            keys, missing = {}, {}
-            for name, length in (("vec", route.frames), ("f0", route.pitch_frames), ("rvc", route.decoder_frames)):
-                path = route.paths[name]
-                level = route._rtx_level(name, length)
-                tail = route._waveform if name == "rvc" else None
-                key = name, path.resolve(), length, tail, level
-                refresh = getattr(route, "refresh", None) if name == "vec" else None
-                if refresh:
-                    if refresh != "conv":
-                        # Incremental attention already crops the queries.
-                        level = None
-                    key = name, path.resolve(), length, tail, level, refresh
-                if name == "f0":
-                    # Distinct feature graphs should not queue behind one pitch
-                    # context. Only their immutable kernels need to be shared.
-                    key += (keys["vec"], os.environ.get("VC_HYBRID_RTX_COMPACT_F0"))
-                if name == "rvc":
-                    # A captured decoder graph refers to both front ends.
-                    key += (keys["vec"], keys["f0"], os.environ.get("VC_HYBRID_TRIM_RESIDUALS"))
-                keys[name] = key
-                if key not in self.stages:
-                    missing[name] = name, path, length, tail, level
-                    if refresh:
-                        missing[name] += (refresh,)
-            if cached_only and missing:
+        keys, requests = self._requests(route)
+        with self.lock:
+            if self.closed or all(k in self.stages for k in keys.values()):
+                return self._pin(keys)
+            if cached_only:
                 return None
-            built = {}
-            self.device.progress = BuildProgress(missing)
-            with ExitStack() as rollback:
-                if len(missing) > 1 and os.environ.get("VC_HYBRID_RTX_PARALLEL") != "0":
-                    futures = {}
-                    try:
-                        # Let SQLite serialize the plans while TensorRT creates
-                        # execution contexts. Drain both queues before returning.
-                        with ThreadPoolExecutor(1) as writer, ThreadPoolExecutor(len(missing)) as executor:
-                            self.device.writer = writer
-                            for name, args in missing.items():
-                                futures[name] = executor.submit(self._build, args)
-                    finally:
-                        self.device.writer = None
-                        # Drain successful builds even when a sibling fails.
-                        for name, task in futures.items():
-                            if not task.cancelled() and task.exception() is None:
-                                built[name] = task.result()
-                                rollback.callback(built[name].close)
-                    for task in futures.values():
-                        stage = task.result()
-                        if stage.saved is not None:
-                            stage.saved.result()
-                            stage.saved = None
-                else:
-                    for name, args in missing.items():
-                        built[name] = self._build(args)
-                        rollback.callback(built[name].close)
-                stages = {n: built[n] if n in built else self.stages[k] for n, k in keys.items()}
-                if "rvc" in built:
-                    built["rvc"].bind_decoder(stages["vec"])
-                for name, stage in built.items():
-                    stage.key, stage.users = keys[name], 0
-                    self.stages[stage.key] = stage
-                for stage in stages.values():
-                    stage.users += 1
-                rollback.pop_all()
-                return stages
+
+        # Serialize only builders. A playing lane can still pin a cached
+        # decoder or release its last lease while a child is compiling.
+        with rtx_compile.builder(self.builders):
+            with self.lock:
+                pinned = self._pin(keys)
+                missing = {n: args for n, args in requests.items() if n not in pinned}
+                if not missing:
+                    return pinned
+                startup = not self.stages
+                self.loading = True
+            try:
+                parallel = len(missing) > 1 and os.environ.get("VC_HYBRID_RTX_PARALLEL") != "0"
+                self.batch = rtx_compile.Batch(self.ordinal, self.device, startup and parallel)
+                self.device.progress = BuildProgress(missing, self.batch.report)
+                with self.device.current():
+                    stages = self._assemble(keys, missing, pinned, parallel and not self.batch.live)
+            except BaseException:
+                with self.lock:
+                    self.loading = False
+                    with self.device.current():
+                        self._release(pinned)
+                    if not startup and not self.stages:
+                        self.closed = True
+                        self.device.close()
+                raise
+            finally:
+                self.batch = self.device.progress = None
+            with self.lock:
+                self.loading = False
+                for name, stage in stages.items():
+                    if name in missing:
+                        stage.key, stage.users = keys[name], 1
+                        self.stages[stage.key] = stage
+            return stages
+
+    def _assemble(self, keys, missing, pinned, parallel):
+        built = {}
+        with ExitStack() as rollback:
+            if parallel:
+                futures = {}
+                try:
+                    # Let SQLite serialize the plans while TensorRT creates
+                    # execution contexts. Drain both queues before returning.
+                    with ThreadPoolExecutor(1) as writer, ThreadPoolExecutor(len(missing)) as executor:
+                        self.device.writer = writer
+                        for name, args in missing.items():
+                            futures[name] = executor.submit(self._build, args)
+                finally:
+                    self.device.writer = None
+                    # Drain successful builds even when a sibling fails.
+                    for name, task in futures.items():
+                        if not task.cancelled() and task.exception() is None:
+                            built[name] = task.result()
+                            rollback.callback(built[name].close)
+                for task in futures.values():
+                    stage = task.result()
+                    if stage.saved is not None:
+                        stage.saved.result()
+                        stage.saved = None
+            else:
+                for name, args in missing.items():
+                    built[name] = self._build(args)
+                    rollback.callback(built[name].close)
+            stages = {n: built[n] if n in built else pinned[n] for n in keys}
+            if "rvc" in built:
+                built["rvc"].bind_decoder(stages["vec"])
+            rollback.pop_all()
+            return stages
 
     def _release(self, stages):
         # The decoder may borrow the encoder's scratch allocation.
+        unused = []
+        for stage in stages.values():
+            stage.users -= 1
+            if not stage.users:
+                del self.stages[stage.key]
+                unused.append(stage)
         with ExitStack() as cleanup:
-            for stage in stages.values():
-                stage.users -= 1
-                if not stage.users:
-                    del self.stages[stage.key]
-                    cleanup.callback(stage.close)
+            for stage in unused:
+                stage.retiring = bool(self.stages)
+                cleanup.callback(stage.close)
 
     def release(self, stages):
         with self.lock:
@@ -588,7 +723,7 @@ class _Pool:
                 with self.device.current():
                     self._release(stages)
             finally:
-                if not self.stages:
+                if not self.stages and not self.loading:
                     self.closed = True
                     self.device.close()
 
@@ -662,7 +797,7 @@ _REFRESH = {
 
 def refresh_frames(window, profile, path):
     mode = os.environ.get("VC_HYBRID_RTX_REFRESH")
-    if (profile not in _REFRESH or path.name != "hubert_base.pt"
+    if (profile not in _REFRESH or path.name not in runtime.front_selection.VEC_PT
             or window.hop != 20 or window.full not in (331, 1031)):
         return None
     if mode is None:
@@ -716,6 +851,7 @@ class Native:
     def configure(self, frames, decoder_frames, pitch_frames, waveform):
         self.close()
         route = self.route
+        runtime.front_selection.resolve_pitch(route, pitch_frames)
         route.frames, route.decoder_frames, route.pitch_frames = frames, decoder_frames, pitch_frames
         self.waveform_frames = route._waveform = waveform if waveform < decoder_frames // 480 + 8 else None
         if self.share_pool is not None:
@@ -747,6 +883,8 @@ class Native:
             self.refresh_fallback = "Insufficient free GPU memory for content history"
         try:
             stages = pool.acquire(route)
+        except rtx_compile.Unavailable:
+            raise
         except (ValueError, RuntimeError, OSError) as exc:
             if not getattr(route, "refresh", None):
                 raise
@@ -761,11 +899,14 @@ class Native:
             raise ValueError("Only fixed-shape, shared RTX routes are supported")
         child = copy(self)
         child.route = copy(self.route)
+        # Pitch window selection may change the resolved filename. Keep file
+        # choices private even when every compiled stage is shared.
+        child.route.paths = dict(self.route.paths)
         child.share_pool = None
         if model is not None:
             if Path(model).suffix.lower() != ".onnx":
                 raise ValueError("Expected a Hybrid ONNX decoder")
-            child.route.paths = dict(self.route.paths, rvc=Path(model))
+            child.route.paths["rvc"] = Path(model)
             child.route.rtx_model = Path(model)
         child.stages = child._acquire(self.pool, child.route)
         child.reused = child.stages["rvc"] is self.stages["rvc"]

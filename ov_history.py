@@ -257,6 +257,11 @@ class Request:
         self.guard = 0
         self.disabled = False
 
+    def invalidate_history(self):
+        """Discard the warmup clock even when real input reaches the same position."""
+        self.position = None
+        self.incremental = self.ready = False
+
     def begin(self, state):
         block = state.window.block
         if (self.disabled or block != self.hop * 960 or state.window.extra not in (144000, 480000)

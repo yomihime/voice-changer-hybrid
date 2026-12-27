@@ -1,11 +1,17 @@
 """In-memory precision profiles for specialized Hybrid ONNX graphs."""
 
 from graphlib import TopologicalSorter
+import json
 
 import numpy as np
 import onnx
 from google.protobuf.message import DecodeError
 from onnx import TensorProto as T, helper, numpy_helper
+
+if __package__:
+    from .stream import SAMPLE_CUTS_40K, UPSAMPLERS
+else:
+    from stream import SAMPLE_CUTS_40K, UPSAMPLERS
 
 
 def _ancestors(nodes, outputs):
@@ -18,6 +24,25 @@ def _ancestors(nodes, outputs):
             needed.update(x for x in node.input if x)
     chain.reverse()
     return chain, needed
+
+
+def _stream_sources(model):
+    """Adapt a standard 40 kHz decoder cached by older importers, in memory only."""
+    if any(p.name == "phase" for p in model.graph.input):
+        return
+    meta = next((p.value for p in model.metadata_props if p.key == "metadata"), "{}")
+    details = json.loads(meta)
+    if isinstance(details, dict) and details.get("samplingRate") == 40000:
+        try:
+            if __package__:
+                from .prepare import stream_graph
+            else:
+                from prepare import stream_graph
+        except ImportError as exc:
+            raise ValueError("Missing RVC streaming converter") from exc
+        if not hasattr(stream_graph, "prepare_stream_model"):
+            raise ValueError("The installed converter lacks 40 kHz streaming support")
+        stream_graph.prepare_stream_model(model)
 
 
 def _oscillator(graph):
@@ -162,6 +187,84 @@ def _flow_tail(graph, frames, total):
     graph.node.extend(nodes)
 
 
+def _check_alignment(sources, up, noise, clip):
+    # Standard export clips the transposed convolution to noise.shape[2].
+    # Only bypass that slice for unit-step, zero-origin matching grids.
+    if (clip.op_type != "Slice" or len(clip.input) != 5 or clip.input[0] != up.output[0]
+            or up.op_type != "ConvTranspose" or noise.op_type != "Conv"):
+        raise ValueError("Unknown decoder alignment")
+    start, end, axis, step = (sources[key] for key in clip.input[1:])
+    for item, value in ((start, 0), (axis, 2), (step, 1)):
+        literal = sources[item.input[0]]
+        if (item.op_type != "Unsqueeze" or literal.op_type != "Constant"
+                or numpy_helper.to_array(literal.attribute[0].t).item() != value):
+            raise ValueError("Unknown decoder slice")
+    gather = sources[end.input[0]]
+    shape = sources[gather.input[0]]
+    index = sources[gather.input[1]]
+    if (end.op_type != "Unsqueeze" or gather.op_type != "Gather" or shape.op_type != "Shape"
+            or shape.input[0] != noise.output[0] or index.op_type != "Constant"
+            or numpy_helper.to_array(index.attribute[0].t).item() != 2):
+        raise ValueError("Unknown decoder width")
+
+
+def _slice_generator(graph, frames, hop):
+    latent = "/Mul_3_output_0"
+    consumers = (latent, "/dec/Transpose_output_0")
+    nodes = []
+    for node in graph.node:
+        for i, key in enumerate(node.input):
+            if key in consumers:
+                node.input[i] = key + "_tail"
+        nodes.append(node)
+        for key in node.output:
+            if key not in consumers:
+                continue
+            count = frames if key == latent else frames * hop
+            args = [key]
+            for suffix, value in (("_start", -count), ("_end", 2147483647), ("_axis", 2)):
+                args.append(key + suffix)
+                nodes.append(helper.make_node("Constant", [], [args[-1]],
+                                              value=numpy_helper.from_array(np.array([value], np.int64))))
+            nodes.append(helper.make_node("Slice", args, [key + "_tail"]))
+    del graph.node[:]
+    graph.node.extend(nodes)
+    del graph.value_info[:]
+
+
+def _native_40k(graph, frames, total, fast):
+    """Bound only local synthesis, preserving full flow and oscillator history."""
+    # The regular tail has a 400 ms lead. Fast RTX returns only 200 ms of
+    # lead, so keep the additional 200 ms internally until the final slice.
+    window = frames + (20 if fast else 0)
+    if window not in range(44, 141, 4) or window > total:
+        return False
+    nodes = {n.name: n for n in graph.node}
+    sources = {key: n for n in graph.node for key in n.output}
+    try:
+        for i, (step, kernel, pad) in enumerate(UPSAMPLERS[400]):
+            up = nodes[f"/dec/ups.{i}/ConvTranspose"]
+            noise = nodes[f"/dec/noise_convs.{i}/Conv"]
+            clip = nodes["/dec/Slice" + (f"_{i}" if i else "")]
+            _check_alignment(sources, up, noise, clip)
+            stride = (40, 4, 2, 1)[i]
+            for node, s, k, p in ((up, step, kernel, pad),
+                                  (noise, stride, (80, 8, 4, 1)[i], stride // 2)):
+                attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+                if (attrs.get("strides") != [s] or attrs.get("kernel_shape") != [k]
+                        or attrs.get("pads") != [p, p] or attrs.get("dilations", [1]) != [1]):
+                    return False
+        if not _trim_residuals(graph, window, 400, sample_cuts=SAMPLE_CUTS_40K):
+            return False
+    except (ValueError, KeyError, IndexError, TypeError):
+        # Unrecognized exports still work with the original PCM-only tail.
+        return False
+    if window < total:
+        _slice_generator(graph, window, 400)
+    del graph.value_info[:]
+    return True
+
+
 def _trim_residuals(graph, frames, hop, *, precise_cuts=None, fast=False, sample_cuts=None):
     """Trim the left side of the four upsampling stages on the original time grid."""
     if (graph.output[0].name != "audio" or len(graph.output[0].type.tensor_type.shape.dim) != 1
@@ -178,6 +281,7 @@ def _trim_residuals(graph, frames, hop, *, precise_cuts=None, fast=False, sample
     # G already runs a short generator. Compare against that same generator,
     # tracking only samples affected by newly inserted slices.
     margin = {"/Mul_3_output_0": 0, "/dec/Transpose_output_0": 0}
+    consumers = {key: [] for key in margin}
     constants = []
 
     def constant(key, values):
@@ -190,6 +294,19 @@ def _trim_residuals(graph, frames, hop, *, precise_cuts=None, fast=False, sample
         if not inputs or original.op_type == "Shape":
             nodes.append(original)
             continue
+        if hop == 400:
+            for key in inputs:
+                if key in consumers:
+                    consumers[key].append(original.name)
+            if original.domain or len(original.output) != 1:
+                return False
+            if original.op_type not in ("Conv", "ConvTranspose", "LeakyRelu", "Add", "Div", "Tanh",
+                                        "Clip", "Gather", "Slice"):
+                return False
+            if original.op_type == "Gather" and any(a.name == "axis" and a.i for a in original.attribute):
+                return False
+            if original.op_type == "Slice" and not original.input[0].startswith("/dec/ups."):
+                return False
         width = max(margin[x] for x in inputs)
         node = original
         if node.name in stages:
@@ -214,6 +331,19 @@ def _trim_residuals(graph, frames, hop, *, precise_cuts=None, fast=False, sample
             attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
             stride, = attrs.get("strides", [1])
             left = attrs.get("pads", [0])[0]
+            if hop == 400:
+                if (attrs.get("auto_pad", b"NOTSET") != b"NOTSET" or "output_shape" in attrs
+                        or attrs.get("output_padding", [0]) != [0] or stride < 1 or left < 0):
+                    return False
+                if node.op_type == "ConvTranspose":
+                    if node.name != f"/dec/ups.{len(seen)}/ConvTranspose":
+                        return False
+                elif not node.name.startswith("/dec/noise_convs."):
+                    kernel, = attrs["kernel_shape"]
+                    dilation, = attrs.get("dilations", [1])
+                    if (stride != 1 or dilation < 1 or 2 * left != dilation * (kernel - 1)
+                            or attrs.get("pads", [0, 0]) != [left, left]):
+                        return False
             if node.op_type == "ConvTranspose":
                 radius = attrs.get("dilations", [1])[0] * (attrs["kernel_shape"][0] - 1)
                 # width is exclusive. The last affected input is width - 1.
@@ -230,6 +360,13 @@ def _trim_residuals(graph, frames, hop, *, precise_cuts=None, fast=False, sample
     # center, whose five-frame window begins at 260 ms.
     # G uses 200 ms less history. Its earliest required RMS sample is 60 ms.
     limit = (6 if fast else 26 if precise else 25) * hop
+    if hop == 400:
+        if (consumers["/Mul_3_output_0"] != ["/dec/conv_pre/Conv"]
+                or consumers["/dec/Transpose_output_0"] != [f"/dec/noise_convs.{i}/Conv" for i in range(4)]):
+            return False
+        # Preserve block + 220 ms: 100 fade, 12 search, 80 detail gain,
+        # 5 envelope and interpolation headroom. Also protect the 6:5 FIR.
+        limit = 18 * hop - 24
     if len(seen) != 4 or margin.get("audio", limit + 1) > limit:
         return False
     # The streaming ABI returns the original length. Only the discarded
@@ -287,24 +424,7 @@ def fused_tail(data, frames, cuts):
         noise = nodes[f"/dec/noise_convs.{i}/Conv"]
         up = nodes[f"/dec/ups.{i}/ConvTranspose"]
         clip = nodes["/dec/Slice" + (f"_{i}" if i else "")]
-        # Standard export clips the transposed convolution to noise.shape[2].
-        # Only bypass that slice for unit-step, zero-origin matching grids.
-        if (clip.op_type != "Slice" or len(clip.input) != 5 or clip.input[0] != up.output[0]
-                or up.op_type != "ConvTranspose" or noise.op_type != "Conv"):
-            raise ValueError("Unknown decoder alignment")
-        start, end, axis, step = (sources[key] for key in clip.input[1:])
-        for item, value in ((start, 0), (axis, 2), (step, 1)):
-            literal = sources[item.input[0]]
-            if (item.op_type != "Unsqueeze" or literal.op_type != "Constant"
-                    or numpy_helper.to_array(literal.attribute[0].t).item() != value):
-                raise ValueError("Unknown decoder slice")
-        gather = sources[end.input[0]]
-        shape = sources[gather.input[0]]
-        index = sources[gather.input[1]]
-        if (end.op_type != "Unsqueeze" or gather.op_type != "Gather" or shape.op_type != "Shape"
-                or shape.input[0] != noise.output[0] or index.op_type != "Constant"
-                or numpy_helper.to_array(index.attribute[0].t).item() != 2):
-            raise ValueError("Unknown decoder width")
+        _check_alignment(sources, up, noise, clip)
         stride = (40, 4, 2, 1)[i]
         pads = attributes(noise, stride, (80, 8, 4, 1)[i], stride // 2)
         advance(noise, cut * stride - pads[0])
@@ -328,19 +448,19 @@ def fused_tail(data, frames, cuts):
 
 def waveform_tail(data: bytes, frames: int, *, crop_flow=True, crop_stages=False, precise_cuts=None, fast=False) -> bytes:
     """Keep enough left context for both the flow and the local HiFi-GAN convolutions."""
-    import json
-
     model = onnx.load_from_string(data)
+    _stream_sources(model)
     graph = model.graph
     _oscillator(graph)
     meta = {p.key: p.value for p in model.metadata_props}
     rate = json.loads(meta.get("metadata", "{}")).get("samplingRate")
     total = next(p for p in graph.input if p.name == "feats").type.tensor_type.shape.dim[1].dim_value
     if rate in (32000, 40000) and any("vc_excitation_grid" in n.output for n in graph.node):
-        # These upsampling kernels have different receptive fields. Keep the
-        # entire generator and crop only its PCM output before the host copy.
+        # Unknown layouts and 32 kHz retain the complete generator.
         if not 0 < frames <= total or len(graph.output) != 1:
             raise ValueError("Unsupported waveform window")
+        if rate == 40000 and crop_stages:
+            _native_40k(graph, frames, total, fast)
         length = frames * (rate // 100)
         for node in graph.node:
             if "audio" in node.output:
@@ -421,25 +541,7 @@ def waveform_tail(data: bytes, frames: int, *, crop_flow=True, crop_stages=False
         del graph.value_info[:]
         onnx.checker.check_model(model)
         return model.SerializeToString()
-    nodes = []
-    for node in graph.node:
-        for i, key in enumerate(node.input):
-            if key in consumers:
-                node.input[i] = key + "_tail"
-        nodes.append(node)
-        for key in node.output:
-            if key not in consumers:
-                continue
-            count = frames if key == latent else frames * hop
-            args = [key]
-            for suffix, value in (("_start", -count), ("_end", 2147483647), ("_axis", 2)):
-                args.append(key + suffix)
-                nodes.append(helper.make_node("Constant", [], [args[-1]],
-                                              value=numpy_helper.from_array(np.array([value], np.int64))))
-            nodes.append(helper.make_node("Slice", args, [key + "_tail"]))
-    del graph.node[:]
-    graph.node.extend(nodes)
-    del graph.value_info[:]
+    _slice_generator(graph, frames, hop)
     graph.output[0].type.tensor_type.shape.dim[0].dim_value = frames * hop
     onnx.checker.check_model(model)
     return model.SerializeToString()
@@ -479,7 +581,9 @@ def _promote(graph, sums, blocked, scope=""):
 def supports_decoder(path) -> bool:
     """Probe a loaded slot without retaining its weights or reading sidecars."""
     try:
-        _oscillator(onnx.load(str(path), load_external_data=False).graph)
+        model = onnx.load(str(path), load_external_data=False)
+        _stream_sources(model)
+        _oscillator(model.graph)
         return True
     except (OSError, ValueError, DecodeError):
         return False

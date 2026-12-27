@@ -5,7 +5,9 @@ import sys
 
 # Use this package's own converter, even with an older external torch runtime.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
-from model_converter.rvc.stream_graph import prepare_stream_graph as prepare
+from model_converter.rvc import stream_graph
+
+prepare = stream_graph.prepare_stream_graph
 
 
 def checkpoint(source, destination):
@@ -24,7 +26,7 @@ def checkpoint(source, destination):
         model = inspect_onnx(staging)
         if model["embChannels"] != 768:
             raise SystemExit(3)
-        if model["f0"] and model["samplingRate"] == 48000:
+        if model["f0"] and model["samplingRate"] in (40000, 48000):
             prepare(staging, destination)
         else:
             staging.rename(destination)

@@ -12,6 +12,8 @@ else:
 
 # The client sends cuda-all (no suffix) for Ultra Quality A.
 RTX_PROFILES = frozenset(("cuda-all", "cuda-all-e", "cuda-all-d", "cuda-all-f", "cuda-all-g"))
+TORCH_RTX_RATES = (40000, 48000)
+NATIVE_RTX_RATES = (32000, *TORCH_RTX_RATES)
 
 
 def rtx_cache_value(name, minimum, maximum, default):
@@ -375,12 +377,12 @@ class Policy:
         if self.native_rtx:
             if (preference not in ("auto", "rtx") or not rtx_preset(profile) or embedder
                     or gpu_ids(profile)[0] not in self.rtx_cards or not slot.metadata.get("f0")
-                    or slot.metadata.get("samplingRate") not in (32000, 40000, 48000)):
+                    or slot.metadata.get("samplingRate") not in NATIVE_RTX_RATES):
                 raise ValueError("Standalone TensorRT-RTX requires a 32/40/48 kHz RVC v2 F0 model and a supported preset")
             return "rtx"
         if preference == "rtx" and (
                 not rtx_preset(profile) or gpu_ids(profile)[0] not in self.rtx_cards
-                or not slot.metadata.get("f0") or slot.metadata.get("samplingRate") != 48000):
+                or not slot.metadata.get("f0") or slot.metadata.get("samplingRate") not in TORCH_RTX_RATES):
             raise ValueError("TensorRT-RTX unavailable for this GPU, model or profile")
         if (self.torch_cuda and preference in ("auto", "torch", "rtx") and slot.checkpoint and not embedder
                 and route == ROUTES["cuda-all"] and (not mix or len(set(mix[2].values())) == 1)):
