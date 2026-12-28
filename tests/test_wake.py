@@ -20,7 +20,105 @@ class Stateless(Sessions):
         return super().run(stage, feed)
 
 
+class Streaming(Stateless):
+    can_share = True
+    advance = True
+
+    def __init__(self):
+        self.events = []
+
+    def info(self):
+        stages = super().info()["stages"]
+        stages["vec"] = dict(stateless=False, advanceOnIdle=self.advance)
+        stages["rvc"]["reused"] = True
+        return {"stages": stages}
+
+    def begin_block(self, state):
+        self.events.append(("begin", state.position))
+
+    def run(self, stage, feed):
+        if stage == "vec":
+            self.events.append(("vec", bool(feed["audio"].any())))
+        return super().run(stage, feed)
+
+    def fork(self, model, separate_cuda):
+        child = Streaming()
+        child.window = self.window
+        child.bad = None
+        child.advance = False
+        return child
+
+
 class Wake(unittest.TestCase):
+    def test_content_advances_with_idle_clock_and_restarts_on_failure(self):
+        rt = Streaming()
+        engine = Engine(None, None, runtime=rt)
+        self.addCleanup(engine.close)
+        engine.idle_skip = True
+        zero = np.zeros(9600, np.int16)
+        weak = zero.copy()
+        weak[100] = -1
+        for i, (packet, mode) in enumerate(zip((zero, zero, zero, weak), ("active", "pitch", "sleep", "active"))):
+            engine.process(packet)
+            self.assertEqual(engine.last["activity"], mode)
+            self.assertEqual(rt.events[-2:], [("begin", (i+1)*9600), ("vec", i == 3)])
+            if mode != "active":
+                self.assertEqual(engine.last["ms"]["decode"], 0.)
+                self.assertGreater(engine.last["ms"]["features"], 0.)
+        self.assertEqual(len(rt.events), 8)
+        engine.reset()
+        engine.process(zero)
+        rt.bad = "vec"
+        with self.assertRaisesRegex(ValueError, "Non-finite"):
+            engine.process(zero)
+        self.assertIsNone(engine.timeline)
+        rt.bad = None
+        engine.process(zero)
+        self.assertEqual(rt.events[-2], ("begin", 9600))
+        self.assertEqual(engine.last["activity"], "active")
+
+    def test_idle_requires_explicit_support_on_each_lane(self):
+        engine = Engine(None, None, runtime=Streaming())
+        self.addCleanup(engine.close)
+        engine.idle_skip = True
+        zero = np.zeros(9600, np.int16)
+        engine.process(zero)
+        other = engine.fork()
+        self.addCleanup(other.close)
+        for _ in range(4):
+            other.process(zero)
+            self.assertEqual(other.last["activity"], "active")
+        self.assertEqual(len(engine.runtime.events), 2)
+        self.assertEqual(len(other.runtime.events), 8)
+        engine.process(zero)
+        self.assertEqual(engine.last["activity"], "pitch")
+
+    def test_streaming_does_not_bypass_stateful_pitch_or_decoder(self):
+        for name in ("f0", "rvc"):
+            with self.subTest(name=name):
+                rt = Streaming()
+                info = rt.info()
+                info["stages"][name]["stateless"] = False
+                rt.info = lambda state=info: state
+                engine = Engine(None, None, runtime=rt)
+                self.addCleanup(engine.close)
+                engine.idle_skip = True
+                for _ in range(4):
+                    engine.process(np.zeros(9600, np.int16))
+                    self.assertEqual(engine.last["activity"], "active")
+                self.assertEqual(len(rt.events), 8)
+
+    def test_idle_disabled_still_advances_stream_once_per_block(self):
+        rt = Streaming()
+        engine = Engine(None, None, runtime=rt)
+        self.addCleanup(engine.close)
+        engine.idle_skip = False
+        for block in (9600, 9600, 9600, 19200, 19200):
+            engine.process(np.zeros(block, np.int16))
+            self.assertEqual(engine.last["activity"], "active")
+        self.assertEqual(rt.events[::2], [("begin", p) for p in (9600, 19200, 28800, 19200, 38400)])
+        self.assertEqual(rt.events[1::2], [("vec", False)] * 5)
+
     def test_zero_skip_preserves_all_samples_and_state(self):
         for n in (1920, 9600, 19200):
             with self.subTest(block=n):

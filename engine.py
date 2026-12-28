@@ -159,6 +159,7 @@ class Engine:
         self.octave_guard = os.environ.get("VC_HYBRID_OCTAVE_GUARD") == "1"
         self.adaptive_index = os.environ.get("VC_HYBRID_ADAPTIVE_INDEX") == "1"
         self._can_rest = False
+        self._advance_vec = False
         self._silent_pitch = None
 
     def reset(self):
@@ -207,12 +208,14 @@ class Engine:
         child._window = self._window
         child._external = self._external
         child._pitch_input = self._pitch_input
-        child._can_rest = self._can_rest and child.runtime.can_share
+        child_stages = child.runtime.info()["stages"]
+        child._configure_idle(child_stages)
+        child._can_rest = child._can_rest and child.runtime.can_share
         child.idle_skip = self.idle_skip
         child.adaptive_fade = self.adaptive_fade
         child.octave_guard = self.octave_guard
         child.adaptive_index = self.adaptive_index
-        if vec or not child.runtime.info()["stages"]["rvc"]["reused"]:
+        if vec or not child_stages["rvc"]["reused"]:
             try:
                 child.warmup(self._window.block, Options(extra=self._window.extra, overlap=self._window.overlap))
             except Exception:
@@ -367,6 +370,17 @@ class Engine:
             hz = self._finish_pitch(state, feed, options, self._run("f0", feed))
         return hz, resident, perf_counter() - start
 
+    def _configure_idle(self, stages):
+        # A streaming encoder can opt into advancing just its normal per-lane
+        # content path on exact silence. Re-seeding is a different contract:
+        # such graphs reconstruct their own caches on the next active block.
+        vec = stages.get("vec", {})
+        self._advance_vec = vec.get("advanceOnIdle") is True
+        self._can_rest = ({"noise", "phase", "excitation", "pitch"} <= set(stages["rvc"]["inputs"])
+                          and all(stages.get(k, {}).get("stateless") is True for k in ("f0", "rvc"))
+                          and (self._advance_vec or vec.get("stateless") is True
+                               or vec.get("reseedAfterIdle") is True))
+
     def _convert(self, pcm, win, options):
         start = perf_counter()
         self._corrections = 0
@@ -382,10 +396,7 @@ class Engine:
             inputs = stages["rvc"]["inputs"]
             self._external = "noise" in inputs
             self._pitch_input = "pitch" in inputs or "feats" not in inputs
-            self._can_rest = ({"noise", "phase", "excitation", "pitch"} <= set(inputs)
-                              and all(stages.get(k, {}).get("stateless") is True or
-                                      (k == "vec" and stages.get(k, {}).get("reseedAfterIdle") is True)
-                                      for k in ("vec", "f0", "rvc")))
+            self._configure_idle(stages)
             self._frames = lengths
         if win != self._window:
             self.reset()
@@ -517,6 +528,12 @@ class Engine:
         # Continue running pitch until zero input has produced an all-zero
         # history. A device-owned pitch ring must still advance on its device.
         prep = perf_counter()
+        features = 0.
+        if self._advance_vec:
+            if hasattr(self.runtime, "begin_block"):
+                self.runtime.begin_block(state)
+            self._run("vec", {"audio": state.audio[None]})
+            features = perf_counter() - prep
         if (self._silent_pitch == options.rmvpe_threshold and state.device_pitch is None
                 and not state.pitch.any()):
             hz, gpu_pitch, elapsed = state.pitch[:win.decoded], None, 0.
@@ -531,7 +548,7 @@ class Engine:
         # Pass pending tails through the regular mixer even if block < fade.
         state.sources(hz, gpu_pitch.phase_sums if gpu_pitch is not None else None)
         ready = perf_counter()
-        timings = dict(prepare=prep - start, features=0., pitch=elapsed, front=pitched - prep,
+        timings = dict(prepare=prep - start, features=features, pitch=elapsed, front=pitched - prep,
                        index=0., condition=ready - pitched, decode=0.)
         return self._finish(options, np.zeros(generated * 480, np.float32), start, ready, timings,
                             hz, gpu_pitch, idle=idle)

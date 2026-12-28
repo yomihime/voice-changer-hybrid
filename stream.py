@@ -404,6 +404,59 @@ def _similarity(x, y):
     return np.dot(x, y) / max(1e-14, np.sqrt(np.dot(x, x) * np.dot(y, y)))
 
 
+def _join_history(overlap):
+    # The emitted join trails the dry input by up to overlap + SOLA search.
+    # Allow 200 ms of attack, 200 ms of a gradual breath becoming audible
+    # and a 120 ms room-tone reference before the breath.
+    width = 2 * HOP
+    return 52 * HOP + (overlap + SEARCH + width - 1) // width * width
+
+
+def _compensate_join(tail, head, fade, mixed, dry):
+    """Restore power in dissimilar, level-matched audio without lifting an attack."""
+    # Two unrelated signals lose about 3 dB in the middle of an amplitude
+    # crossfade. Keep the ordinary fade for periodic or opposing waveforms.
+    rho = _similarity(tail, head)
+    if not -.05 <= rho < .30:
+        return mixed
+    mid = len(fade) // 2
+    region = slice(mid - HOP // 2, mid + HOP // 2)
+    a, b = tail[region], head[region]
+    left, right = np.dot(a, a), np.dot(b, b)
+    if min(left, right) < HOP * 10 ** (-55 / 10) or max(left, right) > min(left, right) * 10 ** .3:
+        return mixed
+
+    # Include the quiet lead-in, even if the decoder has already excited
+    # both halves. Do not change the first consonant following a pause.
+    history = _join_history(len(fade))
+    if dry.size < history:
+        return mixed
+    frames = dry[-history:].reshape(-1, 2 * HOP)
+    powers = np.einsum("ij,ij->i", frames, frames)
+    if powers.min() < max(2 * HOP * 10 ** (-55 / 10), powers.max() * .005):
+        return mixed
+    # Room tone can exceed the quiet threshold. Look for a steady, quiet
+    # 120 ms before or during the lead-in, or as the voice trails off.
+    # Avoid lifting the background on either side of a breath.
+    for edge in (powers[:6], powers[6:12], powers[-6:]):
+        if edge.max() < 4 * edge.min() and edge.mean() < 2 * HOP * 10 ** (-36 / 10):
+            return mixed
+
+    # A locally coherent centre needs less gain than the full window
+    # predicts. The endpoints stay at unity. Never normalize a null.
+    local = np.dot(a, b) / np.sqrt(left * right)
+    if not -.2 <= local < .65:
+        return mixed
+    rho = max(0., rho, local)
+    trial = mixed / np.sqrt(1 - 2 * (1 - rho) * fade * (1 - fade))
+    if np.max(np.abs(trial)) > .93:
+        return mixed
+    step = np.max(np.abs(np.diff(mixed)))
+    if np.max(np.abs(np.diff(trial))) > 1.25 * step:
+        return mixed
+    return trial
+
+
 def _period_fade(tail, head):
     """Select whole periods only inside a stable vowel, after SOLA alignment."""
     n = len(tail)
@@ -518,6 +571,9 @@ class Timeline:
         self._zeros = self._horizon
         size = (waveform_frames * HOP + DELAY + ENVELOPE_LAG
                 if waveform_frames else self._horizon)
+        # Keep the attack guard independent of the decoder's history crop.
+        if window.local_overlap and window.overlap >= 4 * HOP:
+            size = max(size, window.block + _join_history(window.overlap))
         self._raw = _History(size, window.block)
         self._audio = _History(window.full * 160, window.block // 3)
         self.raw = self._raw.storage[:self._raw.size]
@@ -635,7 +691,8 @@ class Timeline:
             raise ValueError("Expected a 48 kHz RVC v2 window")
         overlap = self.window.overlap
         fade = self.fade
-        if self.tail is not None and len(self.tail) != overlap:
+        resizing = self.tail is not None and len(self.tail) != overlap
+        if resizing:
             # The pending waveform is on the previous sample clock. Changing
             # its look-ahead in one step can repeat or remove a consonant.
             # Let the SOLA search follow a small shift on each voiced block.
@@ -704,6 +761,11 @@ class Timeline:
                     a, b = (np.rint(x * 32768.) for x in (trial, mixed))
                     if np.max(abs(a)) <= np.max(abs(b)) and np.max(abs(np.diff(a))) <= np.max(abs(np.diff(b))):
                         mixed, self.fade_samples = trial, width
+            # Never apply gain twice to a tail spanning multiple packets.
+            # Leave short, adaptive and transitioning ramps alone.
+            if (not resizing and self.window.local_overlap and overlap >= 4 * HOP
+                    and self.fade_samples == overlap):
+                mixed = _compensate_join(self.tail, block[:overlap], fade, mixed, self.raw[:-n])
             block[:overlap] = mixed
         self.tail = block[n:]
         self.offset = offset
