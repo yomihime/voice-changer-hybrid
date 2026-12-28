@@ -292,6 +292,35 @@ class RingTests(TestCase):
             with self.assertRaises(ValueError):
                 ring.append(np.zeros((length + 1, 4), np.float16))
 
+    def test_revised_suffix_advances_only_new_frames_across_both_seams(self):
+        rng = np.random.default_rng(219)
+        for size, hop in ((143, 20), (133, 10), (483, 10)):
+            with self.subTest(size=size, hop=hop):
+                ring = ov_history.Ring(size, channels=8)
+                seed = rng.normal(size=(size, 8)).astype(np.float32)
+                ring.reset(seed)
+                expected = seed.astype(np.float16)
+                for i in range(2 * size):
+                    revised = (32, 0, 64, 32, size - hop, 0, 1)[i % 7]
+                    rows = rng.normal(size=(hop + revised, 8)).astype(np.float32)
+                    prefix = expected[hop:size-revised]
+                    expected = np.concatenate((prefix, rows)).astype(np.float16)
+                    ring.append(rows, revised=revised)
+                    self.assertEqual(ring.head, (i + 1) * hop % size)
+                    self.assertTrue(ring.view().flags.c_contiguous)
+                    np.testing.assert_array_equal(ring.view()[0], expected)
+                    np.testing.assert_array_equal(ring.pages[:size], ring.pages[size:])
+
+    def test_invalid_revision_does_not_mutate_history(self):
+        ring = ov_history.Ring(7, channels=2)
+        ring.reset(np.arange(14, dtype=np.float32).reshape(7, 2))
+        before = ring.pages.copy()
+        for n, revised in ((4, -1), (4, 5), (8, 3)):
+            with self.assertRaises(ValueError):
+                ring.append(np.ones((n, 2)), revised=revised)
+            self.assertEqual(ring.head, 0)
+            np.testing.assert_array_equal(ring.pages, before)
+
     def test_bad_history_shapes_do_not_broadcast(self):
         with self.assertRaises(ValueError):
             ov_history.Ring(0)
@@ -445,6 +474,31 @@ class RingTests(TestCase):
         a.begin(state)
         self.assertIsNone(a.position)
         self.assertFalse(a.incremental)
+
+    def test_short_onset_plane_discards_partial_history_and_retries_same_audio(self):
+        program = ov_history.Program(Mock(), Mock(), 165, (32,) * 26, onset=Mock())
+        req = program.create_infer_request()
+        req.position = 9600
+        req.incremental = True
+        req.extend = 32
+        feed = {"audio": np.ones((1, 52960), np.float32)}
+        rows = np.ones((1, req.hop + req.extend, 768), np.float32)
+        req.onset.get_output_tensor.side_effect = [
+            SimpleNamespace(data=rows), SimpleNamespace(data=rows[:, :-1]),
+        ]
+        req.onset.get_tensor.return_value.data = np.ones((1, 165, 768), np.float32)
+        expected = np.full((1, 165, 768), .25, np.float32)
+        req.seed.get_tensor.return_value.data = expected
+        tensor = SimpleNamespace(Tensor=lambda page, **kw: page)
+        with patch.dict("sys.modules", {"openvino": tensor}):
+            actual, = req.infer(feed)
+        req.seed.infer.assert_called_once()
+        self.assertIs(req.seed.infer.call_args.args[0], feed)
+        np.testing.assert_array_equal(actual, expected)
+        self.assertTrue(req.disabled)
+        self.assertIsNone(req.position)
+        req.begin(SimpleNamespace(window=Window(9600), position=19200, audio=feed["audio"][0]))
+        self.assertFalse(req.incremental)
 
     def test_delta_error_retries_same_block_from_full_graph(self):
         a = ov_history.Program(Mock(), Mock(), 165, (32,) * 26).create_infer_request()

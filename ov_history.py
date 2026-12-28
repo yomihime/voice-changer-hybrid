@@ -18,22 +18,28 @@ class Ring:
         if seed.shape != (self.length, self.pages.shape[1]):
             raise ValueError("Invalid history seed")
         self.pages[:self.length] = seed
-        self.pages[self.length:] = seed
+        self.pages[self.length:] = self.pages[:self.length]
         self.head = 0
 
     def view(self):
         return self.pages[None, self.head:self.head + self.length]
 
-    def append(self, rows):
-        n, h, size = len(rows), self.head, self.length
-        if rows.shape != (n, self.pages.shape[1]) or n > size:
-            raise ValueError("History update exceeds the retained prefix")
-        first = min(size - h, n)
-        for offset in (0, size):
-            self.pages[offset+h:offset+h+first] = rows[:first]
-            if first < n:
-                self.pages[offset:offset+n-first] = rows[first:]
-        self.head = (h + n) % size
+    def append(self, rows, *, revised=0):
+        """Replace the newest revised rows and advance by the remaining rows."""
+        n, size = len(rows), self.length
+        if rows.shape != (n, self.pages.shape[1]) or n > size or not 0 <= revised <= n:
+            raise ValueError("Invalid history update")
+
+        # A contiguous write across the seam casts the new FP32 values once.
+        # Mirror only the two touched spans, leaving the older prefix in place.
+        start = (self.head - revised) % size
+        self.pages[start:start + n] = rows
+        first = min(size - start, n)
+        mirror = size + start
+        self.pages[mirror:mirror + first] = self.pages[start:start + first]
+        if first < n:
+            self.pages[:n - first] = self.pages[size:size + n - first]
+        self.head = (start + n) % size
 
 
 @dataclass(frozen=True)
@@ -341,15 +347,12 @@ class Request:
         result = request.get_tensor("unit12").data.copy()
         if not np.isfinite(result).all():
             raise ValueError("Invalid incremental output")
-        # Advance by the block length in 20 ms frames. Everything more recent
-        # than that will be recalculated with new right-hand context.
+        # A wider onset revises the previous suffix. Only the new hop (in
+        # 20 ms frames) advances the clock, even when the write wraps around.
+        count = self.hop + self.extend
         for i, ring in enumerate(self.rings, start=1):
-            rows = request.get_output_tensor(i).data[0, :self.hop + self.extend]
-            if self.extend:
-                # Replace the additional refreshed suffix, then advance by
-                # exactly one block. Do not shift the time grid by the guard.
-                prefix = ring.view()[0, self.hop:-self.extend]
-                ring.reset(np.concatenate((prefix, rows)))
-            else:
-                ring.append(rows)
+            rows = request.get_output_tensor(i).data[0, :count]
+            if len(rows) != count:
+                raise ValueError("Incomplete ContentVec history update")
+            ring.append(rows, revised=self.extend)
         return (result,)

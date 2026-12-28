@@ -174,6 +174,14 @@ With 40 or 80 ms packets the full 85 ms fade carries over to the next packet. On
 
 For fades of at least 40 ms, local WSOLA can refine weak SOLA matches. Only the overlap changes. The next packet keeps its original position. `stream.wsola` reports whether the last packet used the refinement.
 
+#### ささやきと息のつなぎ目 · 轻声接缝 · Breath and whisper joins
+
+相関の低い息を重ねると、同じ強さの音でも中央で約 3 dB 小さくなることがあります。SOLA で位置を決めた後、前後のレベルが近く、入力が続いているつなぎ目だけ、相関に応じて音量を補います。話し始めや静かな背景、ピークに余裕のない区間では通常のフェードを保ちます。次の音を待つ時間は増えません。
+
+两段强度相近、相关性很低的气声交叉淡化时，中央的功率可能下降约 3 dB。SOLA 对齐后，只在持续发声、两侧电平接近时，按相关性补偿接缝。检测到起音、安静底噪或峰值余量不足时保留原淡化。只读取已有历史，不增加等待时间。
+
+Two equally loud, uncorrelated signals can lose about 3 dB at the centre of a crossfade. After SOLA alignment, a correlation-dependent gain restores power for sustained, level-matched sounds. Detected attacks, quiet backgrounds and peaks with little headroom keep the original fade. The check uses existing history and adds no look-ahead.
+
 ### PyTorch CUDA の計測 · 流式对照 · Streaming benchmark
 
 同じ GPU で index を使わないとき、内容特徴量は GPU 上で受け渡します。PyTorch CUDA の最高品質 A・高品質 E・バランス D では RMVPE の中間部の畳み込みのみ FP16 を使い、音高推定の TF32 を無効にします。同じ GPU を使う A のプリセットは 2 枚目以降にも適用します。
@@ -313,6 +321,14 @@ Set `VC_HYBRID_OV_IGPU=1` before starting Server to opt in. Select the same inte
 
 At 200 ms each stream alternates between two private GPU history buffers. D / F / G refresh 64 / 48 / 32 frames, using 64 for the first three blocks at onset. D and F evaluate excitation downsampling with matrix products over adjacent windows. An index up to 64 MiB may be primed at startup even at zero mix. This leaves the mix unchanged. Check `residentHistory`, `residentFallback` and `packedSource` on the relevant stages. Unsupported remote tensors fall back to host history. A failed update retries the current block with the full graph.
 
+### ContentVec · 無音時のストリーム状態
+
+履歴を持つエンコーダーは、無音でも毎ブロック処理できる場合に限り、`stages.vec.advanceOnIdle` に真偽値の `true` を返せます。音高と合成が独自の状態を持たず、入力履歴とリサンプル後の信号がともに完全なゼロのときだけ処理を省きます。ストリームごとに設定を確認し、先頭ブロックで初期化してください。
+
+有状态的内容编码器如果支持在静音时继续逐包更新，可以返回布尔值 `stages.vec.advanceOnIdle = true`。仅当音高和合成阶段无内部状态，且输入历史与重采样后的信号全零时，才允许跳过计算。每路独立声明，首包初始化。
+
+A streaming encoder may set `stages.vec.advanceOnIdle` to boolean `true` to keep running once per silent block. Skipping requires stateless pitch and synthesis stages and exact zero input and resampled histories. Advertise this per stream and initialize on its first block.
+
 ### ContentVec · OpenVINO CPU
 
 RVC の自動選択で全段 CPU を使う場合は G から始めます。全段 OpenVINO CPU、G（200 / 400 ms）または F（200 ms）、履歴 3 秒、標準の `hubert_base.pt` では、8 種類の合成音で入力範囲を測ります。F は第 4・6・8・10・11・12 層を浮動小数点で残し、ほかの 6 層の FFN 投影 12 個を INT8 にします。G は先頭 9 層の FFN 投影 18 個に INT8 を使い、末尾 3 層は FP16 の重みと浮動小数点演算を残します。差分推論では初回と差分で同じグラフを使い、履歴は各音声に分けます。`VC_HYBRID_OV_CPU_PLAN=floatcontent` で音高とデコーダーの高速化を残したまま、特徴抽出を元に戻せます。
@@ -320,6 +336,12 @@ RVC の自動選択で全段 CPU を使う場合は G から始めます。全�
 全 CPU 的 RVC 自动档从 G 开始。全程 OpenVINO CPU、G 档（200 或 400 ms）或 F 档（200 ms）、3 秒历史和标准 `hubert_base.pt` 下，用 8 组合成信号校准。F 档保留第 4、6、8、10、11、12 层的浮点运算，另外 6 层的 12 个前馈投影用 INT8。G 档前 9 层的 18 个前馈投影用 INT8，末三层保留 FP16 权重与浮点运算。开启增量推理后，完整刷新和增量共用一张计算图，每路历史独立。设为 `floatcontent` 可保留音高和解码优化，单独还原内容特征路径。
 
 Automatic all-CPU RVC starts at G. For OpenVINO CPU throughout, G (200 or 400 ms) or F (200 ms), 3 seconds of history and the standard `hubert_base.pt`, eight synthetic signals calibrate activation ranges. F keeps layers 4, 6, 8, 10, 11 and 12 in floating point and uses INT8 for the 12 feed-forward projections in the other layers. On G the first nine layers use INT8 for 18 feed-forward projections. The last three retain FP16 weights and floating-point arithmetic. Incremental mode shares one compiled graph across full and partial refreshes with independent history per stream. Set `VC_HYBRID_OV_CPU_PLAN=floatcontent` to keep only the pitch and decoder optimizations. Inspect `pipelineInfo.stages.vec.contentInt8` and `sharedContentGraph`.
+
+履歴の末尾を再計算するときも、時間は新しい入力分だけ進めます。差分出力の行が足りないときは、不完全な履歴を破棄して同じ入力を全体グラフで処理し直します。
+
+重新计算历史末尾时，时间轴只按新增帧推进。增量输出缺行时，丢弃未完成的缓存更新，用完整计算图重算当前分块。
+
+Revising the history tail advances the clock only by the new frames. If an update returns too few rows, the stream discards the partial history and retries the same packet on the full graph.
 
 Check `pipelineInfo.stages.rvc.polyphase`, `pipelineInfo.stages.f0.deepInt8` and `pipelineInfo.stages.vec.projectionTileRows` for actual use.
 
