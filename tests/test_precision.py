@@ -1,6 +1,7 @@
 """Small, self-contained ONNX fixtures. No CUDA provider or model files needed."""
 
 from importlib.util import find_spec
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -31,6 +32,33 @@ def decoder():
         node("Sin", ["hybrid_phase"], ["sin"], name="/dec/m_source/l_sin_gen/Sin"),
         node("Add", ["sin", "feats"], ["audio"]),
     ], [numpy_helper.from_array(np.float32(0.15709), "scale")])
+
+
+def old_export():
+    """Original five-input VC_CLIENT signature, including the two phase integrals."""
+    node, port = helper.make_node, helper.make_tensor_value_info
+    prefix = "/dec/m_source/l_sin_gen/"
+    graph = decoder()
+    g = graph.graph
+    del g.input[:]
+    g.input.extend([port("feats", T.FLOAT, [1, "t", 768]), port("p_len", T.INT64, [1]),
+                    port("sid", T.INT64, [1]), port("pitch", T.INT64, [1, "t"]),
+                    port("pitchf", T.FLOAT, [1, "t"])])
+    del g.node[4:]
+    del g.output[:]
+    g.output.append(port("audio", T.FLOAT, []))
+    g.node.extend([
+        node("RandomNormalLike", ["feats"], ["z"], name="/RandomNormalLike"),
+        node("RandomNormalLike", ["pitchf"], ["e"], name=prefix + "RandomNormalLike"),
+        node("RandomUniformLike", ["pitchf"], ["p0"], name=prefix + "RandomUniformLike"),
+        node("Add", ["integral", "p0"], ["start"]),
+        node("Sin", ["start"], ["s"], name=prefix + "Sin"),
+        *(node("ReduceL2", [x], [x + "_norm"], keepdims=0) for x in ("z", "e", "s")),
+        node("Add", ["s_norm", "z_norm"], ["osc"]),
+        node("Add", ["osc", "e_norm"], ["audio"]),
+    ])
+    helper.set_model_props(graph, {"metadata": json.dumps(dict(samplingRate=48000, embChannels=768, f0=True))})
+    return graph
 
 
 def pitch():
@@ -477,6 +505,45 @@ class PrecisionTest(unittest.TestCase):
                 self.assertIs(convert(data, name, level), data)
         with self.assertRaises(ValueError):
             convert(data, "vec", "unknown")
+
+    def test_legacy_48k_admission_and_execution_use_the_same_explicit_sources(self):
+        from hybrid import cuda_binding, rtx, runtime
+
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "old.onnx"
+        raw = old_export().SerializeToString()
+        path.write_bytes(raw)
+        self.assertTrue(supports_decoder(path))
+        source, stateless = runtime._ort_source("rvc", path)
+        self.assertTrue(stateless)
+        self.assertIsInstance(source, bytes)
+        frames = 308 * 480
+        self.assertEqual(rtx.stage_source(runtime, "rvc", path, frames, None, "a"), source)
+        data, _ = cuda_binding.specialize(source, "rvc", frames, runtime.input_shapes, True)
+        for blob in (phase64(raw), data):
+            m = onnx.load_from_string(blob)
+            onnx.checker.check_model(m)
+            self.assertTrue(runtime._stateless_onnx(m))
+            self.assertEqual({x.name for x in m.graph.input}, {
+                "feats", "p_len", "pitch", "pitchf", "sid", "phase", "noise", "excitation"})
+        self.assertEqual(path.read_bytes(), raw)
+        self.assertEqual(runtime._ort_source("vec", path), (path, False))
+        path.write_bytes(source)
+        self.assertEqual(runtime._ort_source("rvc", path), (path, True))
+
+    def test_legacy_conversion_does_not_bypass_stateless_check(self):
+        from hybrid import runtime
+
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "unknown.onnx"
+        model = old_export()
+        model.graph.node[4].name = "/UnknownNormal"
+        path.write_bytes(model.SerializeToString())
+        self.assertFalse(supports_decoder(path))
+        self.assertEqual(runtime._ort_source("rvc", path), (path, False))
+        model = old_export()
+        model.graph.node[-1].output[0] = "raw"
+        model.graph.node.append(helper.make_node("Dropout", ["raw"], ["audio"]))
+        path.write_bytes(model.SerializeToString())
+        self.assertEqual(runtime._ort_source("rvc", path), (path, False))
 
     def test_decoder_probe_rejects_other_formats_and_does_not_cache(self):
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "test.onnx"

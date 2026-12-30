@@ -27,12 +27,12 @@ def _ancestors(nodes, outputs):
 
 
 def _stream_sources(model):
-    """Adapt a standard 40 kHz decoder cached by older importers, in memory only."""
+    """Upgrade standard five-input exports in memory, leaving the original slot intact."""
     if any(p.name == "phase" for p in model.graph.input):
         return
     meta = next((p.value for p in model.metadata_props if p.key == "metadata"), "{}")
     details = json.loads(meta)
-    if isinstance(details, dict) and details.get("samplingRate") == 40000:
+    if isinstance(details, dict) and details.get("samplingRate") in (40000, 48000):
         try:
             if __package__:
                 from .prepare import stream_graph
@@ -41,8 +41,14 @@ def _stream_sources(model):
         except ImportError as exc:
             raise ValueError("Missing RVC streaming converter") from exc
         if not hasattr(stream_graph, "prepare_stream_model"):
-            raise ValueError("The installed converter lacks 40 kHz streaming support")
+            raise ValueError("The installed converter lacks streaming support")
         stream_graph.prepare_stream_model(model)
+
+
+def upgrade_decoder(model):
+    """Adapt an old export in place. Discard the model if validation fails."""
+    _stream_sources(model)
+    _oscillator(model.graph)
 
 
 def _oscillator(graph):
@@ -550,6 +556,7 @@ def waveform_tail(data: bytes, frames: int, *, crop_flow=True, crop_stages=False
 def phase64(data: bytes, *, blocked=False) -> bytes:
     """Accumulate only the two RVC oscillator sums in double precision."""
     model = onnx.load_from_string(data)
+    _stream_sources(model)
     graph = model.graph
     _, chain, _ = _oscillator(graph)
     sums = {n.output[0] for n in chain if n.op_type == "CumSum"}
@@ -582,10 +589,9 @@ def supports_decoder(path) -> bool:
     """Probe a loaded slot without retaining its weights or reading sidecars."""
     try:
         model = onnx.load(str(path), load_external_data=False)
-        _stream_sources(model)
-        _oscillator(model.graph)
+        upgrade_decoder(model)
         return True
-    except (OSError, ValueError, DecodeError):
+    except (OSError, ValueError, DecodeError, onnx.checker.ValidationError):
         return False
 
 
@@ -722,6 +728,8 @@ def convert(data: bytes, name: str, level: str, *, double_phase=False) -> bytes:
     if name == "f0":
         _pitch(model.graph, level)
     else:
+        if name == "rvc":
+            _stream_sources(model)
         from onnxruntime.transformers.float16 import convert_float_to_float16
         converted = convert_float_to_float16(model, keep_io_types=True)
         if name == "rvc":

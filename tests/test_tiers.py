@@ -16,7 +16,7 @@ class PrecisionRoutes(unittest.TestCase):
             (self.root / (name + ".onnx")).write_bytes(b"local")
         self.enterContext(patch.dict(os.environ, VC_HYBRID_ACCEL="graph", VC_HYBRID_POLICY="333",
                                      VC_HYBRID_VARIANT="cuda-only", VC_HYBRID_WARM_PROFILES=""))
-        self.enterContext(patch.object(runtime, "_stateless_onnx", return_value=True))
+        self.enterContext(patch.object(runtime, "_ort_source", side_effect=lambda _, p: (p, True)))
         os.environ.pop("VC_HYBRID_DECODER_TF32", None)
         self.compile = self.enterContext(patch.object(runtime, "_ort", side_effect=self.compile_graph))
 

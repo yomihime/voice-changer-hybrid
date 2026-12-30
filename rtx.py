@@ -762,6 +762,18 @@ def stage_source(api, name, path, frames, tail, level, *, fused=True):
             import precision
         data = api._tail_graph(path, frames, tail, fast=level == "g")
         source = precision.fused_tail(data, tail, cuts)
+    elif name == "rvc" and not tail:
+        # No waveform crop to add explicit inputs for legacy five-port exports.
+        import onnx
+        if __package__:
+            from .precision import upgrade_decoder
+        else:
+            from precision import upgrade_decoder
+        source = path.read_bytes()
+        model = onnx.load_from_string(source)
+        if not any(x.name == "phase" for x in model.graph.input):
+            upgrade_decoder(model)
+            source = model.SerializeToString()
     else:
         source = (api._tail_graph(path, frames, tail, crop_stages=trim_residuals(tail, level), fast=level == "g",
                                   precise_cuts=precise_cuts(tail, level)) if tail else path.read_bytes())
