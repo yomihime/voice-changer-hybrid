@@ -4,7 +4,7 @@
 
 **Hybrid は [Voice Changer](https://github.com/yomihime/voice-changer) の標準推論エンジンです。** [如月怜 (yomihime)](https://github.com/yomihime) が開発・保守しています。RVC v2 は声の細かさと PC の負荷に合わせて 5 段階から選べます。Beatrice V2 rc.0 は ONNX で動きます。
 
-このソース版は Hybrid 1.20 対応の Server と組み合わせてください。公開版 Desktop 1.0.0 では Hybrid 1.19 のままお使いください。
+**Hybrid 1.20.0** は Client と Server がどちらも **1.1.0 以上** で使えます。Desktop 1.0.0 では引き続き Hybrid 1.19.0 をお使いください。 [配布ページ](https://github.com/yomihime/voice-changer-hybrid/releases)
 
 Hybrid 1.20 では、対応する RTX と 32/40/48 kHz・F0 ありの標準 RVC v2 PTH なら **TensorRT-RTX** だけで 5 段階を使えます。PyTorch CUDA にも切り替えたいときは、両方にチェックを入れてください。RTX 20 シリーズなどでは対応する PyTorch CUDA を選んでください。
 
@@ -44,7 +44,7 @@ Hybrid の RVC で、GPU メモリの使い方を見直し、CPU や Intel 内�
 
 | 使いたい声 | Server で用意するもの |
 | --- | --- |
-| 標準の RVC v2 PTH | 対応する NVIDIA GPU なら **PyTorch CUDA** だけで直接読めます。 |
+| 標準の RVC v2 PTH | 対応する RTX なら **TensorRT-RTX** 単体で使えます。RTX 20 シリーズなどは **PyTorch CUDA** をどうぞ。 |
 | 対応する RVC v2 ONNX | **ONNX Runtime** または **OpenVINO**。CPU だけで始めるなら ONNX Runtime CPU が最小構成です。 |
 | Beatrice V2 rc.0 ZIP | **OpenVINO CPU** がおすすめ。ZIP は開かず、そのまま専用モードで使えます。 |
 
