@@ -51,7 +51,8 @@ def _stft(model):
 
 def specialize(path, name, frames, shapes, graph):
     import onnx
-    model = onnx.load(str(path), load_external_data=False)
+    model = (onnx.load_from_string(path) if isinstance(path, bytes)
+             else onnx.load(str(path), load_external_data=False))
     if any(t.external_data for t in model.graph.initializer):
         raise ValueError("External graph data")
     shapes = shapes(name, frames, {x.name for x in model.graph.input})

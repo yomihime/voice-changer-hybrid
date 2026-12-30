@@ -42,7 +42,7 @@ class Devices(unittest.TestCase):
         self.ort.OrtValue.ortvalue_from_shape_and_type.side_effect = self.tensor
         self.enterContext(patch.dict(sys.modules, onnxruntime=self.ort, openvino=Mock()))
         self.enterContext(patch.object(runtime, "_openvino", side_effect=self.openvino))
-        self.stateless = self.enterContext(patch.object(runtime, "_stateless_onnx", return_value=True))
+        self.stateless = self.enterContext(patch.object(runtime, "_ort_source", side_effect=lambda _, p: (p, True)))
         self.enterContext(patch.object(cuda_binding, "cuda_runtime", return_value=self.dll))
         self.specialize = self.enterContext(patch.object(cuda_binding, "specialize",
                                               side_effect=lambda path, *args: (str(path), False)))
@@ -321,7 +321,7 @@ class Devices(unittest.TestCase):
         self.assertEqual(original.info()["stages"]["vec"]["acceleration"], "off")
         with self.assertRaisesRegex(RuntimeError, "capture"):
             self.load("mix-g1a-c-g1d", original)
-        self.stateless.return_value = False
+        self.stateless.side_effect = lambda _, p: (p, False)
         with self.assertRaisesRegex(ValueError, "stateless"):
             self.load("mix-g1a-c-g1d")
 

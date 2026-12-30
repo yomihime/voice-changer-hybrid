@@ -468,7 +468,7 @@ class SharedWorker(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, VC_HYBRID_POLICY="313", VC_HYBRID_WARM_PROFILES="cuda-vec"), \
                 patch("hybrid.policy.cuda_available", return_value=True), \
                 patch.object(runtime, "_ort", side_effect=ort), \
-                patch.object(runtime, "_stateless_onnx", return_value=True), \
+                patch.object(runtime, "_ort_source", side_effect=lambda _, p: (p, True)), \
                 patch("hybrid.transport.threading.Timer") as timer:
             for busy in (False, True):
                 base = Runtime(self.data, self.data, "cpu", 3, Engine, Options)
@@ -506,7 +506,7 @@ class SharedWorker(unittest.IsolatedAsyncioTestCase):
         self.app.close()
         with patch.dict(os.environ, VC_HYBRID_POLICY="313", VC_HYBRID_METRICS="1",
                         VC_HYBRID_WARM_PROFILES="cuda-vec"), patch("hybrid.policy.cuda_available", return_value=True), \
-                patch.object(runtime, "_ort", side_effect=ort), patch.object(runtime, "_stateless_onnx", return_value=True):
+                patch.object(runtime, "_ort", side_effect=ort), patch.object(runtime, "_ort_source", side_effect=lambda _, p: (p, True)):
             base = Runtime(self.data, self.data, "cpu", 3, Engine, Options)
             self.app = Transport(base, "secret")
             self.addCleanup(self.app.close)
@@ -621,7 +621,7 @@ class SharedWorker(unittest.IsolatedAsyncioTestCase):
             return run.__call__, info
 
         self.enterContext(patch.object(runtime, "_ort", side_effect=ort))
-        state = self.enterContext(patch.object(runtime, "_stateless_onnx", return_value=True))
+        state = self.enterContext(patch.object(runtime, "_ort_source", side_effect=lambda _, p: (p, True)))
         streams = self.enterContext(patch.object(runtime, "_CudaStream", side_effect=lambda _: object()))
         for mode in ("", "serial", "threads", "streams"):
             with self.subTest(mode=mode), patch.dict(os.environ, VC_HYBRID_PARALLEL=mode):
@@ -700,7 +700,7 @@ class SharedWorker(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(4, base.warmed)
                 self.app.close()
                 self.assertFalse(base.warmed)
-        state.return_value = False
+        state.side_effect = lambda _, p: (p, False)
         with patch.dict(os.environ, VC_HYBRID_PARALLEL="threads"):
             base = Runtime(self.data, self.data, "cuda-vec", 3, Engine, Options)
             self.addCleanup(base.close)

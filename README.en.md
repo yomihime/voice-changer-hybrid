@@ -4,7 +4,7 @@
 
 **Hybrid is the default inference engine for [Voice Changer](https://github.com/yomihime/voice-changer).** Developed and maintained by [如月怜 (yomihime)](https://github.com/yomihime), it offers five RVC v2 presets for different listening and compute needs. Beatrice V2 rc.0 runs through ONNX.
 
-This source build needs a Server that supports Hybrid 1.20. Stay on Hybrid 1.19 with Desktop 1.0.0.
+**Hybrid 1.20.0** requires **Client and Server 1.1.0 or later**. Keep Hybrid 1.19.0 if you use Desktop 1.0.0. [Engine downloads](https://github.com/yomihime/voice-changer-hybrid/releases)
 
 With Hybrid 1.20, a supported RTX card and a standard 32/40/48 kHz RVC v2 PTH voice with F0, **TensorRT-RTX** alone runs all five presets. Select both components to switch to PyTorch CUDA as well. For older cards such as the RTX 20 series, choose a compatible PyTorch CUDA build.
 
@@ -44,7 +44,7 @@ Examples use resident ContentVec on TensorRT-RTX, 200 ms blocks and 3 s of extra
 
 | Voice | What to set up in Server |
 | --- | --- |
-| Standard RVC v2 PTH | On a compatible NVIDIA GPU, **PyTorch CUDA** alone can read the original file. |
+| Standard RVC v2 PTH | Use **TensorRT-RTX** alone on compatible RTX cards or **PyTorch CUDA** on older cards such as the RTX 20 series. |
 | Compatible RVC v2 ONNX | **ONNX Runtime** or **OpenVINO**. ONNX Runtime CPU is the smallest CPU setup. |
 | Beatrice V2 rc.0 ZIP | Try **OpenVINO CPU** in Exclusive mode. Leave the ZIP intact. |
 

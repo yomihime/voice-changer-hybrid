@@ -4,7 +4,7 @@
 
 **Hybrid 是 [Voice Changer](https://github.com/yomihime/voice-changer) 的默认推理引擎。** 由 [如月怜 (yomihime)](https://github.com/yomihime) 开发和维护。使用 RVC v2 时，可以在五档预设里选择适合自己的音质和负载。Beatrice V2 rc.0 通过 ONNX 推理。
 
-此源码版需要支持 Hybrid 1.20 的 Server。已发布的 Desktop 1.0.0 请继续使用 Hybrid 1.19。
+**Hybrid 1.20.0** 需要 Client 和 Server 均为 **1.1.0 或更高版本**。Desktop 1.0.0 请继续使用 Hybrid 1.19.0。[下载引擎](https://github.com/yomihime/voice-changer-hybrid/releases)
 
 从 Hybrid 1.20 起，兼容 RTX 搭配标准 32/40/48 kHz、带 F0 的 RVC v2 PTH，单选 **TensorRT-RTX** 就能使用全部五档。想随时切换到 PyTorch CUDA，可以同时勾选两项。RTX 20 系等旧卡请选择兼容的 PyTorch CUDA。
 
@@ -44,7 +44,7 @@ Hybrid 的 RVC 优化了显存使用，也减轻了 CPU 和 Intel 核显的计�
 
 | 想用的音色 | 在 Server 准备什么 |
 | --- | --- |
-| 标准 RVC v2 PTH | 兼容的 NVIDIA 显卡只需 **PyTorch CUDA**，直接读取原文件。 |
+| 标准 RVC v2 PTH | 兼容的 RTX 可单装 **TensorRT-RTX**，RTX 20 系等旧卡可选 **PyTorch CUDA**。 |
 | 兼容的 RVC v2 ONNX | **ONNX Runtime** 或 **OpenVINO**。只用 CPU 且想少下载一些，选 ONNX Runtime CPU。 |
 | Beatrice V2 rc.0 ZIP | 推荐 **OpenVINO CPU**。用独占模式，原始 ZIP 直接导入，不用解压。 |
 

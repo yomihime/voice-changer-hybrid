@@ -580,11 +580,10 @@ def _compile_ov(core, name, path, frames, device, half, waveform_frames, mixed=N
                                     **({"waveformFrames": waveform_frames} if waveform_frames else {}))
 
 
-def _stateless_onnx(path):
+def _stateless_onnx(model):
     """Only share standard, flat inference graphs with no implicit generators."""
     import onnx
 
-    model = onnx.load(path, load_external_data=False)
     unsafe = {"Bernoulli", "Dropout", "Multinomial", "Loop", "Scan", "If"}
     return (not model.functions and not model.training_info
             and all(not t.external_data for t in model.graph.initializer)
@@ -593,6 +592,29 @@ def _stateless_onnx(path):
                     and all(a.type not in (onnx.AttributeProto.GRAPH, onnx.AttributeProto.GRAPHS)
                             for a in n.attribute)
                     for n in model.graph.node))
+
+
+def _ort_source(name, path):
+    """Check the same graph we will execute, including on acceleration retries."""
+    import onnx
+
+    model = onnx.load(path, load_external_data=False)
+    if _stateless_onnx(model):
+        return path, True
+    if name == "rvc" and {x.name for x in model.graph.input} == {"feats", "p_len", "pitch", "pitchf", "sid"}:
+        # Older RVC exports generate noise and phase internally. Replace only
+        # the known generators, then recheck *all* nodes before sharing.
+        if __package__:
+            from .precision import upgrade_decoder
+        else:
+            from precision import upgrade_decoder
+        try:
+            upgrade_decoder(model)
+        except (ValueError, onnx.checker.ValidationError):
+            return path, False
+        if _stateless_onnx(model):
+            return model.SerializeToString(), True
+    return path, False
 
 
 class _CudaStream:
@@ -773,7 +795,7 @@ def _session(name, path, frames, device, cuda_dll_dir, stream, acceleration, tra
              *, fuse, precise=False, waveform_frames=None):
     import onnxruntime as ort
 
-    source = str(path)
+    source = path if isinstance(path, bytes) else str(path)
     rewritten = False
     if acceleration or waveform_frames:
         source, rewritten = cuda_binding.specialize(path, name, frames, input_shapes,
@@ -1368,7 +1390,7 @@ class Runtime:
                                       **({"half": True} if name in self.ov_half else {}))
             elif device in ("CUDA", "ORT") and (self.parallel or (
                     device == "CUDA" and os.environ.get("VC_HYBRID_ACCEL") in ("graph", "static", "bound"))):
-                stateless = _stateless_onnx(path)
+                path, stateless = _ort_source(name, path)
                 accel = os.environ.get("VC_HYBRID_ACCEL") if device == "CUDA" and not stream and stateless else None
                 if strict:
                     # Unlike optional acceleration on the original routes, a requested
