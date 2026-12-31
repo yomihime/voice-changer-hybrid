@@ -4,7 +4,7 @@
 
 **Hybrid は [Voice Changer](https://github.com/yomihime/voice-changer) の標準推論エンジンです。** [如月怜 (yomihime)](https://github.com/yomihime) が開発・保守しています。RVC v2 は声の細かさと PC の負荷に合わせて 5 段階から選べます。Beatrice V2 rc.0 は ONNX で動きます。
 
-**Hybrid 1.20.0** は Client と Server がどちらも **1.1.0 以上** で使えます。Desktop 1.0.0 では引き続き Hybrid 1.19.0 をお使いください。 [配布ページ](https://github.com/yomihime/voice-changer-hybrid/releases)
+**Hybrid 1.20.0** は Client と Server がどちらも **1.1.0 以上** で使えます。Desktop 1.0.0 では引き続き Hybrid 1.19.0 をお使いください。 [配布ページ](https://github.com/yomihime/voice-changer-hybrid/releases/tag/v1.20.0)
 
 Hybrid 1.20 では、対応する RTX と 32/40/48 kHz・F0 ありの標準 RVC v2 PTH なら **TensorRT-RTX** だけで 5 段階を使えます。PyTorch CUDA にも切り替えたいときは、両方にチェックを入れてください。RTX 20 シリーズなどでは対応する PyTorch CUDA を選んでください。
 
